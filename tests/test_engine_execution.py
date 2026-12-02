@@ -54,7 +54,10 @@ def test_s4_classification():
     assert classify_order_error(BrokerError("place: Invalid trading_session for region")) == "session"
     assert classify_order_error(BrokerError("place: 401 Unauthorized")) == "auth"
     assert classify_order_error(BrokerError("place: 429 Too Many Requests")) == "rate_limit"
-    assert classify_order_error(BrokerError("place: insufficient buying power")) == "order_rejected"
+    assert classify_order_error(BrokerError("place: insufficient buying power")) == "funds"
+    assert classify_order_error(BrokerError(
+        "place_stock_order: Server error (HTTP 417): [OPENAPI_NIGHT_DAY_BUYING_POWER_INSUFFICIENT_FOR_CASH] "
+        "Insufficient 24H Trading BP to place this order.")) == "funds"
 
 
 def test_s4_only_rejections_count_and_session_blocks():
@@ -64,9 +67,63 @@ def test_s4_only_rejections_count_and_session_blocks():
     e._order_failed(BrokerError("429 Too Many Requests"), "o3", "c3")
     assert e.order_failures == 0
     assert e.order_send_blocked() is True
-    e._order_failed(BrokerError("insufficient buying power"), "o4", "c4")
+    e._order_failed(BrokerError("rejected qty 1401 @ 403.25"), "o4", "c4")
     assert e.order_failures == 1
 
+
+
+def test_execution_funds_rejection_pauses_buys_without_counting():
+    """Webull 24H buying-power rejections used to count toward the 3-fail kill switch, so the
+    overnight loop tripped it every few minutes. They now pause opening orders for the
+    session phase instead, alert once, and do not count."""
+    e = Eng(n=3)
+    err = BrokerError("place_stock_order: Server error (HTTP 417): "
+                      "[OPENAPI_NIGHT_DAY_BUYING_POWER_INSUFFICIENT_FOR_CASH] Insufficient 24H "
+                      "Trading BP to place this order.")
+    alerts = []
+    e.db = SimpleNamespace(log=lambda level, msg, alert=False: alerts.append(alert))
+    for i in range(5):
+        e._order_failed(err, f"o{i}", f"c{i}")
+    assert e.order_failures == 0 and e.tripped == []
+    assert e.order_send_blocked() is True
+    assert e._session_block_why == "funds"
+    assert alerts == [True, False, False, False, False]
+
+
+def _bp_eng(balance_text):
+    e = Eng()
+    e.s = SimpleNamespace(broker_mode="webull")
+    e.broker = SimpleNamespace(balance_text=AsyncMock(return_value=balance_text))
+    return e
+
+
+_BAL = """=== Account Balance ===
+Net Liquidation: 1100362.33
+ --- USD ---
+ Cash Balance: 468555.66
+ Buying Power: 4555.66
+ Available Withdrawal:{w}
+"""
+
+
+def test_execution_fresh_buying_power_overnight_uses_withdrawable():
+    set_test_time(datetime.fromisoformat("2026-11-19T22:00:00-05:00").astimezone(ET))
+    assert asyncio.run(_bp_eng(_BAL.format(w="1200.50"))._fresh_buying_power()) == 1200.50
+    # UAT prints N/A: fall back to Buying Power (a broker rejection then pauses buys)
+    assert asyncio.run(_bp_eng(_BAL.format(w="N/A"))._fresh_buying_power()) == 4555.66
+
+
+def test_execution_fresh_buying_power_core_ignores_withdrawable():
+    assert asyncio.run(_bp_eng(_BAL.format(w="1200.50"))._fresh_buying_power()) == 4555.66
+
+
+def test_execution_fresh_buying_power_fails_closed():
+    e = _bp_eng("""=== Account Balance ===
+Net Liquidation: 5
+""")
+    with pytest.raises(ValueError):
+        asyncio.run(e._fresh_buying_power())
+    assert asyncio.run(Eng()._fresh_buying_power()) is None
 
 def test_s4_uncount_transport():
     e = Eng(n=99)

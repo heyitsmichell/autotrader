@@ -251,6 +251,23 @@ class EntryChaser:
     async def _resend(self, t: dict, prop: dict, px: float) -> bool:
         eng, pid, sym = self.eng, prop["id"], prop["symbol"]
         qty, old = prop["quantity"], prop["client_order_id"]
+        if getattr(eng.s, "broker_mode", "") == "webull":
+            try:
+                buying_power = await eng._fresh_buying_power()
+            except ValueError as exc:
+                reason = f"entry chase stopped: {exc}; BUY not re-sent"
+                eng.db.update_proposal(pid, status="rejected", reason=reason)
+                eng.db.cancel_trade(pid, "chase_no_buying_power")
+                eng.db.log("warn", f"{sym}: {reason}", alert=True)
+                return True
+            order_value = float(qty) * float(px)
+            if buying_power is not None and order_value > max(0.0, buying_power) + 0.005:
+                reason = (f"entry chase stopped: current buying power ${buying_power:,.2f} is below "
+                          f"estimated order value ${order_value:,.2f}; BUY not re-sent")
+                eng.db.update_proposal(pid, status="rejected", reason=reason)
+                eng.db.cancel_trade(pid, "chase_no_buying_power")
+                eng.db.log("warn", f"{sym}: {reason}", alert=True)
+                return True
         # The fill tracker may have closed the ledger row ('cancelled') while we waited for our own
         # cancel to confirm. Re-open it atomically with the new limit BEFORE anything is sent; if it
         # cannot be re-opened the fill would never be tracked / protected, so do not send.

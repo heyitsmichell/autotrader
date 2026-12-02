@@ -14,6 +14,7 @@ from statistics import NormalDist
 from ..broker import BrokerError
 from ..market import is_trading_day, market_is_open, now_et, now_utc
 from ..portfolio import ACTIVE, parse_orders, parse_position_rows
+from ..portfolio_parsing import parse_balance
 from ..engine.util import parse_occ
 from . import analytics, registry
 from .strategies import momentum, putwrite, rebalance, vaa
@@ -38,6 +39,20 @@ def _f(v) -> float | None:
         return None if v is None else float(v)
     except (TypeError, ValueError):
         return None
+
+
+async def _fresh_buying_power(settings, broker) -> float | None:
+    """Broker buying power for live Webull opens; non-Webull brokers use their own guards."""
+    if getattr(settings, "broker_mode", "") != "webull":
+        return None
+    try:
+        raw = await broker.balance_text()
+    except Exception as exc:  # noqa: BLE001 - opening orders fail closed on a live account
+        raise ValueError(f"could not verify current buying power ({type(exc).__name__}: {exc})") from exc
+    value = parse_balance(raw or "").get("buying_power")
+    if value is None:
+        raise ValueError("broker balance did not include buying power")
+    return float(value)
 
 
 def _meta(row: dict | None) -> dict:

@@ -135,6 +135,8 @@ def load_settings() -> Settings:
         performance_min_days=max(2, _int("PERFORMANCE_MIN_DAYS", 60)),
         performance_history_days=min(2000, max(60, _int("PERFORMANCE_HISTORY_DAYS", 400))),
         performance_risk_free_rate=max(0.0, _float("PERFORMANCE_RISK_FREE_RATE", 0.0)),
+        performance_baseline_date=_str("PERFORMANCE_BASELINE_DATE", ""),
+        performance_baseline_net_liq=max(0.0, _float("PERFORMANCE_BASELINE_NET_LIQ", 0.0)),
         # Backtester (Phase 1)
         backtest_data_dir=_dir("BACKTEST_DATA_DIR", DATA_DIR / "bars"),
         backtest_results_dir=_dir("BACKTEST_RESULTS_DIR", DATA_DIR / "backtests"),

@@ -77,16 +77,30 @@ _AUTH_TOKENS = ("unauthorized", "unauthorised", "forbidden", "token expired", "e
                 "invalid signature", "invalid api key", "permission denied", "login token",
                 "token missing", "device not registered")
 
+_FUNDS_TOKENS = ("buying_power", "buying power", "insufficient_fund", "insufficient fund",
+                 "trading bp", "withdrawable amount")
+
+
+def _funds_rejection(e: BrokerError) -> bool:
+    """True when the broker refused an order for lack of funds, e.g. Webull
+    ``[OPENAPI_NIGHT_DAY_BUYING_POWER_INSUFFICIENT_FOR_CASH] Insufficient 24H Trading BP``."""
+    msg = str(e).lower()
+    return any(token in msg for token in _FUNDS_TOKENS)
+
+
 def classify_order_error(e: BrokerError) -> str:
-    """Classify a failed order call: "transport" (no reply), "rate_limit", "session", "auth",
-    or "order_rejected" (a definite price/size/buying-power style rejection). Only
-    "order_rejected" counts toward the consecutive-failure kill."""
+    """Classify a failed order call: "transport" (no reply), "rate_limit", "funds" (not enough
+    buying power), "session", "auth", or "order_rejected" (a definite price/size style
+    rejection). Only "order_rejected" counts toward the consecutive-failure kill; "funds" and
+    "session" pause new opening orders until the session phase changes instead."""
     from ..broker.parsers import is_rate_limited
     msg = str(e)
     if getattr(e, "transport", False):
         return "transport"
     if is_rate_limited(msg):
         return "rate_limit"
+    if _funds_rejection(e):
+        return "funds"
     if _session_rejection(e):
         return "session"
     low = msg.lower()

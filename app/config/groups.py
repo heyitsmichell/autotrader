@@ -74,6 +74,11 @@ GROUP_FIELDS: dict[str, tuple[str, ...]] = {
         "backtest_exit_on_trend_break", "backtest_ml_enabled", "backtest_fetch_count",
         "backtest_fetch_delay_seconds",
     ),
+    "PerformanceSettings": (
+        "performance_daily_enabled", "performance_benchmark_symbol", "performance_min_days",
+        "performance_history_days", "performance_risk_free_rate", "performance_baseline_date",
+        "performance_baseline_net_liq",
+    ),
     "LLMSettings": (
         "llm_model", "groq_fallback_model", "nvidia_nim_model", "llm_min_cycle_minutes",
         "llm_timeout_seconds", "llm_deadline_seconds",

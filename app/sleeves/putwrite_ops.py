@@ -173,6 +173,18 @@ class PutWriteMixin:
         s = self.s
         cap_usd = min([c for c in (s.max_order_usd, getattr(s, "max_order_notional", 0)) if c] or [0])
         closing = intent.endswith("_TO_CLOSE")
+        if intent == "SELL_TO_OPEN":
+            try:
+                buying_power = await _fresh_buying_power(s, self.broker)
+            except ValueError as exc:
+                self.db.log("warn", f"Sleeve put-write: {intent} {n} {sym} not sent: {exc}", alert=True)
+                return
+            collateral = float(n) * float(occ["strike"]) * 100.0
+            if buying_power is not None and collateral > max(0.0, buying_power) + 0.005:
+                self.db.log("warn", f"Sleeve put-write: {intent} {n} {sym} not sent; current buying power "
+                                    f"${buying_power:,.2f} is below cash collateral ${collateral:,.2f}",
+                            alert=True)
+                return
         if not closing and cap_usd and px * 100 > cap_usd:
             self.db.log("warn", f"Sleeve put-write: one contract (${px * 100:,.0f}) exceeds MAX_ORDER_USD="
                                 f"{cap_usd:,.0f}; raise it before enabling sleeves", alert=True)

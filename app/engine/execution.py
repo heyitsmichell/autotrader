@@ -23,6 +23,7 @@ from ..risk import reprice_violation
 from ..market import (market_is_open, market_is_open_extended, now_et, now_utc, order_session,
                       session_phase)
 from ..portfolio import ACTIVE, DONE_CANCELLED, parse_orders
+from ..portfolio_parsing import parse_balance
 from ..portfolio_parsing import _age as _row_age_seconds
 from ..risk import OptionRiskManager, RiskManager
 from ..sizing import max_allowed_qty, ml_size_factor, overnight_scaled_qty, volatility_scaled_qty
@@ -52,6 +53,27 @@ class ExecutionMixin(_Host):
             if intent:
                 return not intent.endswith("_TO_CLOSE")
         return str(p.get("side", "BUY")).upper() == "BUY"
+
+    async def _fresh_buying_power(self) -> float | None:
+        """Read buying power directly before a Webull equity BUY; None for non-Webull brokers."""
+        if getattr(self.s, "broker_mode", "") != "webull":
+            return None
+        try:
+            balance_text = await self.broker.balance_text()
+        except Exception as exc:  # noqa: BLE001 - a BUY must fail closed if funds cannot be checked
+            raise ValueError(f"could not verify current buying power ({type(exc).__name__}: {exc})") from exc
+        bal = parse_balance(balance_text or "")
+        buying_power = bal.get("buying_power")
+        if buying_power is None:
+            raise ValueError("broker balance did not include buying power")
+        buying_power = float(buying_power)
+        # Overnight (24H) BUYs are checked by Webull against withdrawable cash, which can be far
+        # below Buying Power. Use it when the broker reports it (UAT prints N/A; a rejection
+        # then pauses buys for the session via _order_failed).
+        withdrawable = bal.get("available_withdrawal")
+        if withdrawable is not None and order_session() == "NIGHT":
+            buying_power = min(buying_power, float(withdrawable))
+        return buying_power
 
     async def _auto_execute_run(self, run_id: int) -> None:
         """TRADING_MODE=auto: place the run's pending proposals (slow cycle and fast loop).
@@ -95,7 +117,10 @@ class ExecutionMixin(_Host):
             what = f"#{pid} {p['side']} {p['quantity']} {p['symbol']} @ {p['limit_price']}"
 
             if opening and self.order_send_blocked():
-                reason = ("the broker rejected the last order for its trading session; new orders "
+                cause = ("for insufficient buying power"
+                         if getattr(self, "_session_block_why", "") == "funds"
+                         else "for its trading session")
+                reason = (f"the broker rejected the last order {cause}; new orders "
                           "are paused until the session changes")
                 self.db.update_proposal(pid, status="rejected", reason=reason, decided_by=actor)
                 self.db.log("warn", f"Order {what} not sent: {reason}")
@@ -344,6 +369,24 @@ class ExecutionMixin(_Host):
         entrust_type = "AMOUNT" if is_frac and not sell else "QTY"
         total_cash_amount = p["quantity"] * p["limit_price"] if is_frac and not sell else None
 
+        # Check before preview so a known buying-power rejection does not count toward the
+        # consecutive broker-failure guard. Recheck immediately before sending below as well.
+        if p["side"] == "BUY" and not is_option:
+            try:
+                buying_power = await self._fresh_buying_power()
+            except ValueError as exc:
+                reason = f"{exc}; BUY not sent"
+                self.db.update_proposal(pid, status="rejected", decided_by=actor, reason=reason)
+                self.db.log("warn", f"Order {what} blocked before preview: {reason}")
+                return
+            order_value = float(p["quantity"]) * float(p["limit_price"])
+            if buying_power is not None and order_value > max(0.0, buying_power) + 0.005:
+                reason = (f"current buying power ${buying_power:,.2f} is below the estimated "
+                          f"order value ${order_value:,.2f}; BUY not sent")
+                self.db.update_proposal(pid, status="rejected", decided_by=actor, reason=reason)
+                self.db.log("warn", f"Order {what} blocked before preview: {reason}")
+                return
+
         try:
             preview = await self.broker.preview_order(sym, p["side"], p["quantity"],
                                                       p["limit_price"],
@@ -357,6 +400,24 @@ class ExecutionMixin(_Host):
             self.db.log("error", f"Order {what} preview failed: {e}")
             self._order_failed(e, what, "")   # preview: nothing was sent
             return
+
+        # Preview does not reserve funds. Re-read just before placement because another order
+        # or manual trade may have consumed buying power during the preview call.
+        if p["side"] == "BUY" and not is_option:
+            try:
+                buying_power = await self._fresh_buying_power()
+            except ValueError as exc:
+                reason = f"{exc}; BUY not sent"
+                self.db.update_proposal(pid, status="rejected", decided_by=actor, reason=reason)
+                self.db.log("warn", f"Order {what} blocked before placement: {reason}")
+                return
+            order_value = float(p["quantity"]) * float(p["limit_price"])
+            if buying_power is not None and order_value > max(0.0, buying_power) + 0.005:
+                reason = (f"current buying power ${buying_power:,.2f} is below the estimated "
+                          f"order value ${order_value:,.2f}; BUY not sent")
+                self.db.update_proposal(pid, status="rejected", decided_by=actor, reason=reason)
+                self.db.log("warn", f"Order {what} blocked before placement: {reason}")
+                return
 
         # The entry coid is reused when the row already carries one (a re-send must not mint a
         # second id); it is persisted below, before the first broker call that uses it.
@@ -554,8 +615,20 @@ class ExecutionMixin(_Host):
         (or a transport timeout, un-counted later by uncount_failure). The threshold is checked
         here so a burst trips at once via the ``error_trip_cb`` hook the supervisor installs."""
         kind = classify_order_error(e)
+        if kind == "funds":
+            # Not enough buying power: retrying in this session only repeats the rejection (and
+            # used to trip the kill switch every few minutes overnight). Pause opening orders
+            # until the session phase changes; alert once per pause.
+            first = not self.order_send_blocked()
+            self._session_block = (now_et().date().isoformat(), session_phase())
+            self._session_block_why = "funds"
+            self.db.log("warn", f"{what}: broker reports insufficient buying power ({e}); new "
+                                "orders paused until the session changes (not counted as a "
+                                "failure)", alert=first)
+            return
         if kind == "session":
             self._session_block = (now_et().date().isoformat(), session_phase())
+            self._session_block_why = "session"
             self.db.log("warn", f"{what}: session rejection ({e}); new orders paused until the "
                                 "session changes (not counted as a failure)", alert=True)
             return

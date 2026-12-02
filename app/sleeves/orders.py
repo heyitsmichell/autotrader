@@ -15,6 +15,18 @@ class OrdersMixin:
         else:
             px = (bid or ref) * (1 - OFFSET_BPS / 1e4)
         px = round(px, 2)
+        if side == "BUY":
+            try:
+                buying_power = await _fresh_buying_power(self.s, self.broker)
+            except ValueError as exc:
+                self.db.log("warn", f"Sleeve {sid}: BUY {qty} {sym} not sent: {exc}", alert=True)
+                return 0
+            order_value = float(qty) * px
+            if buying_power is not None and order_value > max(0.0, buying_power) + 0.005:
+                self.db.log("warn", f"Sleeve {sid}: BUY {qty} {sym} not sent; current buying power "
+                                    f"${buying_power:,.2f} is below estimated order value ${order_value:,.2f}",
+                            alert=True)
+                return 0
         coid = registry.coid_for(sid)
         oid = self.db.add_sleeve_order(sid, sym, "stock", side, qty, px, coid, reason=why)
         if side == "SELL":          # shares leave the sleeve when the sell is sent (see module doc)

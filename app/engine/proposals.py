@@ -258,10 +258,11 @@ class ProposalsMixin(_Host):
         self.db.log("warn", f"Deterministic SELL for {symbol} not accepted: {result}")
         return False
 
-    def _max_allowed_qty(self, p: dict, last_price: float, held: float) -> float:
+    def _max_allowed_qty(self, p: dict, last_price: float, held: float,
+                         buying_power: float | None = None) -> float:
         """Compute the maximum allowed quantity for a BUY based on all risk limits."""
         return max_allowed_qty(self.s, limit_price=p["limit_price"], last_price=last_price,
-                               held=held, stop_loss=p.get("sl"))
+                               held=held, stop_loss=p.get("sl"), buying_power=buying_power)
 
     async def _on_proposal(self, run_id: int, args: dict, sig_override: dict | None = None) -> str:
         """Validate, gate and store one proposal. The reply is a short status string.
@@ -484,8 +485,15 @@ class ProposalsMixin(_Host):
                 held = (await self.broker.positions()).get(p["symbol"], 0.0)
             except BrokerError as e:
                 return f"REJECTED (positions): could not read positions: {e}"
-            max_allowed = self._max_allowed_qty(p, last_price, held)
+            try:
+                buying_power = await self._fresh_buying_power()
+            except ValueError as e:
+                return f"REJECTED (buying power): {e}"
+            max_allowed = self._max_allowed_qty(p, last_price, held, buying_power)
             if max_allowed == 0:
+                if buying_power is not None and buying_power <= 0:
+                    return (f"REJECTED (buying power): broker reports ${buying_power:,.2f} "
+                            "available; no BUY capacity")
                 return ("REJECTED (quantity): no capacity for this trade under current limits. "
                         f"max_order_qty={self.s.max_order_qty}, max_order_usd={self.s.max_order_usd}, "
                         f"max_position_usd={self.s.max_position_usd}, "
@@ -515,7 +523,8 @@ class ProposalsMixin(_Host):
                     target = volatility_scaled_qty(self.s, target, atr, p["limit_price"])
                 # Re-apply hard limits after volatility scaling (vol scaling can increase qty up to max_factor)
                 target = max_allowed_qty(self.s, limit_price=p["limit_price"], last_price=last_price,
-                                          held=held, stop_loss=p.get("sl"), max_qty_override=target)
+                                          held=held, stop_loss=p.get("sl"), max_qty_override=target,
+                                          buying_power=buying_power)
             # Bracket orders (OTOCO) require whole shares; round down if fractional trading is enabled
             use_brackets = self.s.bracket_orders
             if self.s.bracket_orders and self.s.fractional_enabled:

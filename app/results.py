@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from statistics import median
 
 from .engine.util import parse_occ
@@ -218,10 +218,28 @@ def _with_account_starts(series: list[dict], states: dict, starts: dict, db) -> 
     return out
 
 
-def pnl(db, days: int) -> dict:
+def pnl(db, days: int, *, baseline_date: str = "", baseline_net_liq: float = 0.0,
+        baseline_sleeve_capital: float = 0.0, enabled_sleeves=()) -> dict:
     ms, ss = db.sleeve_equity_series(days), db.shadow_equity_series(days)
     states = db.sleeve_states()
-    mstarts = _with_account_starts(ms, states, _starts(ms, states, SLEEVES), db)
+    if baseline_date:
+        ms = [r for r in ms if r["day"] >= baseline_date]
+        if baseline_net_liq > 0 and ms:
+            baseline_row = {"day": (date.fromisoformat(baseline_date) - timedelta(days=1)).isoformat(),
+                            "total": float(baseline_net_liq)}
+            enabled = set(enabled_sleeves)
+            allocated = 0.0
+            for sid in SLEEVES:
+                if sid == "swing":
+                    continue
+                cap = float(baseline_sleeve_capital) if sid in enabled else 0.0
+                baseline_row[sid] = cap if sid in enabled else None
+                allocated += cap
+            baseline_row["swing"] = round(float(baseline_net_liq) - allocated, 2)
+            ms.insert(0, baseline_row)
+    mstarts = _starts(ms, states, SLEEVES)
+    if not baseline_date:
+        mstarts = _with_account_starts(ms, states, mstarts, db)
     shadow_ids = list(shadow_registry.IDS)
     shstates = {i: db.shadow_state(i) for i in shadow_ids}
     main = _block(ms, SERIES, mstarts)

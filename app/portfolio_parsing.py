@@ -14,6 +14,9 @@ BALANCE_FIELDS = {
     "currency": "Currency", "cash": "Total Cash Balance", "market_value": "Total Market Value",
     "unrealized": "Total Unrealized P&L", "net_liq": "Net Liquidation", "day_pnl": "Day P&L",
     "buying_power": "Buying Power",
+    # Webull checks overnight (24H) BUYs against withdrawable cash, not Buying Power. UAT
+    # prints "N/A" here, which parses to None (unknown).
+    "available_withdrawal": "Available Withdrawal",
 }
 ACTIVE = {"SUBMITTED", "PARTIAL_FILLED", "PARTIALLY_FILLED", "WORKING", "NEW", "ACCEPTED"}
 DONE_CANCELLED = {"CANCELLED", "CANCELED", "FAILED", "REJECTED", "EXPIRED"}

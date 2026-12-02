@@ -111,6 +111,8 @@ class Settings:
     performance_min_days: int         # minimum trading days before a p-value is reported
     performance_history_days: int     # daily bars requested from the broker per refresh
     performance_risk_free_rate: float # annual risk-free rate used by Sharpe/alpha (0 = off)
+    performance_baseline_date: str     # optional account reset date (YYYY-MM-DD) for Results P&L
+    performance_baseline_net_liq: float  # account value at the reset date; 0 = use stored history
 
     # Backtester (Phase 1). Deterministic daily bars, off by default (CLI only).
     backtest_data_dir: Path

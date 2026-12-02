@@ -201,15 +201,25 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
     # ------------------------------------------------------------------ state
     def _ensure_states(self) -> None:
         today = now_et().date().isoformat()
+        baseline_day = self.s.performance_baseline_date or today
         cap = float(self.s.sleeve_start_capital)
         states = self.db.sleeve_states()
         for sid in registry.NON_SWING:
             if sid not in states:
-                self.db.upsert_sleeve_state(sid, cash=cap, start_capital=cap, start_date=today,
+                self.db.upsert_sleeve_state(sid, cash=cap, start_capital=cap, start_date=baseline_day,
                                             peak_equity=cap, paused=False)
                 self.db.log("info", f"Sleeve {registry.get(sid).name} started with ${cap:,.0f} virtual cash")
+            elif abs(float(states[sid].get("start_capital") or 0.0) - cap) > 0.005:
+                # A changed account allocation can be rebased automatically only when it has
+                # no positions or working orders. Never rescale live holdings behind the user.
+                if (not self.db.sleeve_holdings(sid)
+                        and not self.db.sleeve_orders(sid, 1, OPEN_STATUSES)):
+                    self.db.upsert_sleeve_state(sid, cash=cap, start_capital=cap,
+                                                start_date=baseline_day, peak_equity=cap)
+                    self.db.log("info", f"Sleeve {registry.get(sid).name} rebased to ${cap:,.0f} "
+                                         f"starting capital from {baseline_day}")
         if "swing" not in states:
-            self.db.upsert_sleeve_state("swing", start_date=today, paused=False)
+            self.db.upsert_sleeve_state("swing", start_date=baseline_day, paused=False)
 
     def _cash(self, sid: str) -> float:
         return float((self.db.sleeve_state(sid) or {}).get("cash") or 0.0)
@@ -339,11 +349,21 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
         day's SPY close. Every line is then indexed from the same starting point.
         """
         series = self.db.sleeve_equity_series(days)
-        start = self.common_start_date()
+        start = self.s.performance_baseline_date or self.common_start_date()
         if not start:
             return {"series": series, "start_date": None}
         series = [r for r in series if r["day"] >= start]
         base = self._baseline_row(start)
+        if self.s.performance_baseline_date and self.s.performance_baseline_net_liq > 0:
+            if base is None:
+                base = {"day": (date.fromisoformat(start) - timedelta(days=1)).isoformat(),
+                        "baseline": True}
+            cap = float(self.s.sleeve_start_capital)
+            enabled = set(self.enabled_ids()) if self.s.sleeves_enabled else set()
+            for sid in registry.NON_SWING:
+                base[sid] = cap if sid in enabled else None
+            base["swing"] = round(float(self.s.performance_baseline_net_liq) - cap * len(enabled), 2)
+            base["total"] = float(self.s.performance_baseline_net_liq)
         return {"series": ([base] if base else []) + series, "start_date": start}
 
     def common_start_date(self) -> str | None:
