@@ -21,7 +21,8 @@ ACCOUNTS = "1. ID: ACC1 Class: INDIVIDUAL_MARGIN\n"
 
 
 class FakeBroker:
-    def __init__(self, settings, accounts=ACCOUNTS, buy_error=None):
+    def __init__(self, settings, accounts=ACCOUNTS, buy_error=None, bp=1000.0):
+        self.bp = bp
         self.settings = settings
         self.calls = []
         self.accounts = accounts
@@ -46,7 +47,8 @@ class FakeBroker:
         return "ACC1"
 
     async def balance_text(self):
-        return "Total Cash Balance: 1000.00\nBuying Power: 1000.00\nNet Liquidation: 1000.00\n"
+        return (f"Total Cash Balance: {self.bp:.2f}\nBuying Power: {self.bp:.2f}\n"
+                "Net Liquidation: 1000.00\n")
 
     async def positions_raw(self, fresh=False):
         i = min(self.pos_calls, len(self.positions_seq) - 1)
@@ -281,3 +283,10 @@ def test_no_broker_price_recommends_market(monkeypatch, capsys):
     monkeypatch.setattr(lfc, "_yahoo_last", lambda sym: 201.0)
     code, b = run(["--amount", "10", "--send"], answers=ANS)
     assert "SLEEVE_FRACTIONAL_ORDER_TYPE=market" in capsys.readouterr().out
+
+
+def test_send_refused_when_buying_power_below_amount(capsys):
+    code, b = run(["--amount", "10", "--send"], bp=4.0)
+    out = capsys.readouterr().out
+    assert code == 2 and b.calls == []
+    assert "buying power" in out and "4.00" in out

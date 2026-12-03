@@ -107,7 +107,17 @@ Momentum strategy (SWING_ENABLED=false). It never receives this PC's `.env`, dat
 > **Auto trading.** On a live account strategies place no orders unless `ALLOW_LIVE_AUTO_TRADING=true`
 > (otherwise the bot raises one error alert a day and stays idle). `live.env.example` ships with it (and
 > `SLEEVE_FRACTIONAL`) set to `false`; you set both to `true` after the fractional check passes, and then
-> the first rebalance trades **by itself**, without asking you first.
+> the first rebalance trades **by itself**, without asking you first. Set `SLEEVE_FRACTIONAL=true`
+> **before** `ALLOW_LIVE_AUTO_TRADING=true` (or press "Rebalance now" after switching): with fractional off
+> most names above $100 get 0 shares and the month closes quietly with the cash idle.
+>
+> **Multi-currency account (Webull SG).** The bot trades with the USD balance only: keep USD cash in
+> the account for trading. Your own positions and orders (for example an option you bought in the
+> Webull app) are left alone and excluded from the strategy: with SWING_ENABLED=false the bot never
+> adopts, exits, stops, cancels or flattens anything it did not create (also not on "Flatten all").
+> USD cash moves from your personal trades or currency conversions are detected as external flows
+> (an alert fires; they are not counted as strategy P&L). Keep separate personal trading small, or tell
+> the bot (rebase) if alerts fire.
 >
 > **23/5 trading.** From Sun 2026-12-06 9 p.m. ET the US exchanges move to 23/5 trading. Fractional
 > (dollar-amount) orders stay regular-session only (9:30-16:00 ET), which is when this strategy trades.

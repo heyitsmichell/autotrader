@@ -191,6 +191,8 @@ class ReconcileMixin(_Host):
     async def _adopt_orphan_orders(self) -> int:
         """Broker open orders that no proposal or protective row knows: record them as
         ``orphan`` proposals (status only, never executed) and alert."""
+        if not getattr(self.s, "swing_enabled", True):
+            return 0        # swing off: orders we did not create are the owner's; ignore them
         open_text = await self.broker.open_orders_text()
         known = self.db.known_client_order_ids()
         n = 0
@@ -243,8 +245,8 @@ class ReconcileMixin(_Host):
         """Held equities with a known stop price but no stop at the broker or in our records get
         one re-placed (only when BRACKET_ORDERS is on). Positions with no known stop price are
         reported as unprotected and alerted."""
-        if not self.s.bracket_orders:
-            return 0
+        if not self.s.bracket_orders or not getattr(self.s, "swing_enabled", True):
+            return 0        # swing off: no stop alerts/re-placing for positions we do not manage
         if summary is None:
             summary = {"unprotected": []}
         positions = await fresh_positions(self.broker)

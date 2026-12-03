@@ -56,19 +56,30 @@ class ValuationMixin:
             if not p and fb:
                 # e.g. 403 MARKET_DATA_NOT_SUBSCRIBED: do not ask the broker again for a while
                 blocked[sym] = time.monotonic() + self.BROKER_PX_BACKOFF
+        from_yahoo = False
         if not p and fb:
             p = await self._yahoo_price(sym)
+            from_yahoo = bool(p)
         if p:
             snap["last"][sym] = float(p)
+            if from_yahoo:
+                snap.setdefault("yahoo", set()).add(sym)
         return _f(p)
 
     async def _prefetch_prices(self, syms, snap: dict, force: bool = False) -> None:
         """With the Yahoo fallback on, price all symbols the snapshot lacks in ONE download."""
         if not self._fallback_on():
             return
-        need = [x for x in dict.fromkeys(syms) if not snap["last"].get(x)]
+        yahoo = snap.setdefault("yahoo", set())
+        # force also refreshes symbols whose price came from Yahoo earlier (it may be minutes old)
+        need = [x for x in dict.fromkeys(syms)
+                if not snap["last"].get(x) or (force and x in yahoo)]
         if need:
-            await self._yahoo_prices(need, force=force)
+            got = await self._yahoo_prices(need, force=force)
+            for x in need:
+                if got.get(str(x).upper()):
+                    snap["last"][x] = float(got[str(x).upper()])
+                    yahoo.add(x)
 
     async def _yahoo_prices(self, syms, force: bool = False) -> dict[str, float | None]:
         """Latest Yahoo price per symbol, cached (hits 300 s, failures 60 s; ``force`` ignores positive
@@ -112,7 +123,7 @@ class ValuationMixin:
 
     async def _yahoo_price(self, sym: str) -> float | None:
         """Yahoo price for one symbol via the shared cache (see ``_yahoo_prices``)."""
-        return (await self._yahoo_prices([sym])).get(sym)
+        return (await self._yahoo_prices([sym])).get(str(sym).upper())
 
     def _value(self, snap: dict) -> dict[str, dict]:
         """{sleeve: {equity, cash, invested}} plus 'total'. Swing = net liq minus the others."""

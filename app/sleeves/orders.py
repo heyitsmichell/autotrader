@@ -63,10 +63,10 @@ class OrdersMixin:
             if amount is not None:
                 await self.broker.place_order(sym, "BUY", qty, px, coid, entrust_type="AMOUNT",
                                               total_cash_amount=amount, trading_session="CORE",
-                                              order_type="MARKET" if market else "LIMIT")
+                                              order_type="MARKET")   # Webull: fractional is MARKET only
             elif fractional_sell:
                 await self.broker.place_order(sym, side, qty, px, coid, trading_session="CORE",
-                                              order_type="MARKET" if market else "LIMIT")
+                                              order_type="MARKET")
             else:
                 if frac and market:
                     await self.broker.place_order(sym, side, qty, px, coid, trading_session="CORE",
@@ -81,7 +81,8 @@ class OrdersMixin:
                 if side == "SELL":
                     self._adjust_holding(sid, sym, qty, None)
                 self.db.log("warn", f"Sleeve {sid}: {side} {qty} {sym} rejected: {e}")
-                if amount is not None and re.search(r"fraction", str(e), re.I):
+                if (amount is not None and re.search(r"fraction", str(e), re.I)
+                        and re.search(r"not support|not allow|ineligible|unsupported|not eligible", str(e), re.I)):
                     key = f"sleeve_whole_only:{sid}"
                     cur = list(self.db.get_kv(key) or [])
                     if sym not in cur:
@@ -180,7 +181,15 @@ class OrdersMixin:
     def _finish(self, r: dict, status: str, why: str) -> None:
         rest = float(r["qty"]) - float(r.get("filled_qty") or 0)
         if rest > 1e-9 and r["side"] == "SELL" and r["kind"] == "stock":
-            self._adjust_holding(r["sleeve"], r["symbol"], rest, None)   # unsold shares come back
+            px = float(r.get("price") or r.get("limit_price") or 0)
+            if (status in ("rejected", "failed") and getattr(self.s, "sleeve_fractional", False)
+                    and 0 < rest < 1 and rest * px < float(self.s.sleeve_fractional_min_usd)):
+                # sub-minimum remainder refused: it can never be sold from here, write it off
+                self.db.log("warn", f"Sleeve {r['sleeve']}: fractional remainder {r['symbol']} {rest:g} shares "
+                                    f"(${rest * px:,.2f}) below Webull's $5 minimum; "
+                                    "sell it in Webull app", alert=True)
+            else:
+                self._adjust_holding(r["sleeve"], r["symbol"], rest, None)   # unsold shares come back
         self.db.update_sleeve_order(r["id"], status=status, reason=f"{r.get('reason') or ''}; {why}".strip("; "))
 
     def _apply_fill(self, r: dict, q: float, px: float) -> None:

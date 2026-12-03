@@ -100,3 +100,39 @@ def chunks_usd(amount, cap_usd):
     out = [piece] * (n - 1)
     out.append(round(amount - piece * (n - 1), 2))
     return out
+
+
+FRACTIONAL_REST_HEADROOM = 0.97
+
+
+def split_buy(dollars, price, buffer_pct=0.0, min_usd=5.0):
+    """Split a fractional-account BUY of ``dollars`` into (whole shares, remainder dollars or None).
+
+    Webull: fractional orders are MARKET and an AMOUNT order must be below one share's price and
+    at least ``min_usd``. The whole part is sized with the MARKET guard buffer so it fits."""
+    if dollars <= 0 or price <= 0:
+        return 0, None
+    whole = int(math.floor(dollars / (price * (1 + buffer_pct / 100)) + 1e-9))
+    rest = dollars - whole * price
+    if rest >= price:                       # rounding: keep it strictly below one share
+        rest = price - 0.01
+    rest = min(rest, price * FRACTIONAL_REST_HEADROOM)   # a cent of Yahoo/Webull drift must not reach 1 share
+    rest = math.floor(rest * 100 + 1e-6) / 100
+    if rest < min_usd or rest >= price:
+        return whole, None
+    return whole, rest
+
+
+def split_sell(qty, price, decimals=4, full_exit=False, min_usd=5.0):
+    """Split a SELL of ``qty`` shares into (whole shares, fractional rest or 0.0, rest_below_min).
+
+    The rest is 0 < r < 1 shares. Below ``min_usd`` it is skipped for a trim and still attempted
+    for a full exit (``rest_below_min`` is then True so the caller can write it off if refused)."""
+    whole = int(math.floor(qty + 1e-9))
+    rest = floor_dec(max(0.0, qty - whole), decimals)
+    if rest <= 0:
+        return whole, 0.0, False
+    below = rest * price < min_usd
+    if below and not full_exit:
+        return whole, 0.0, False
+    return whole, rest, below

@@ -78,12 +78,14 @@ async def test_fractional_buys_use_amount(e):
     await mgr.tick()
     assert mgr.last_error is None
     c = e.broker.calls
-    assert len(c) == 2 and all(x["entrust_type"] == "AMOUNT" and x["side"] == "BUY" for x in c)
-    assert all(x["total_cash_amount"] >= 5 and x["session"] == "CORE" for x in c)
-    assert sum(x["total_cash_amount"] for x in c) <= 995.0
+    amts = [x for x in c if x.get("entrust_type") == "AMOUNT"]
+    assert {x["sym"] for x in amts} == {"AAA", "BBB"} and all(x["side"] == "BUY" for x in c)
+    assert all(5 <= x["total_cash_amount"] and x["session"] == "CORE" for x in amts)
+    assert all(x["total_cash_amount"] < {"AAA": 707, "BBB": 50}[x["sym"]] for x in amts)   # Webull: below one share
+    assert sum(x["total_cash_amount"] for x in amts) + sum(x["qty"] * x["px"] for x in c if x not in amts) <= 995.0
     row = next(o for o in e.db.sleeve_orders("momentum", 10) if o["symbol"] == "AAA")
     assert row["meta_json"] and "AMOUNT" in row["meta_json"]
-    aaa = next(x for x in c if x["sym"] == "AAA")
+    aaa = next(x for x in amts if x["sym"] == "AAA")
     e.broker.fill(aaa["coid"], 0.7029, 707.0)
     await mgr.sync_orders()
     h = {x["symbol"]: x for x in e.db.sleeve_holdings("momentum")}
@@ -111,7 +113,7 @@ async def test_fractional_sell_chunks_by_max_order_usd(e):
     e.db.set_sleeve_holding("momentum", "AAA", "stock", 1.37, 300.0)
     eng, mgr = build(e, max_order_usd=150.0)
     await mgr.tick()
-    assert [x["qty"] for x in e.broker.calls if x["side"] == "SELL"] == [0.5, 0.5, 0.37]
+    assert [x["qty"] for x in e.broker.calls if x["side"] == "SELL"] == [1.0, 0.37]
 
 
 async def test_fractional_rejection_falls_back_to_whole_only(e):
@@ -156,7 +158,7 @@ async def test_dust_dropped_symbol_cleaned_and_buys_proceed(e):
     eng, mgr = build(e)
     await mgr.tick()
     assert not any(x["side"] == "SELL" for x in e.broker.calls)
-    assert [x["sym"] for x in e.broker.calls] == ["BBB"]
+    assert {x["sym"] for x in e.broker.calls} == {"BBB"}
     assert all(h["symbol"] != "CCC" for h in e.db.sleeve_holdings("momentum"))
 
 
@@ -197,3 +199,45 @@ async def test_market_setting_sends_whole_share_sell_as_market(e):
     await mgr.tick()
     sells = [x for x in e.broker.calls if x["side"] == "SELL"]
     assert sells and all(x.get("order_type") == "MARKET" and "entrust_type" not in x for x in sells)
+
+
+async def test_fractional_message_without_unsupported_wording_not_whole_only(e):
+    e.broker.prices = {"AAA": 707.0}
+    e.broker.fail_amount = {"AAA": "fractional order amount invalid"}
+    seed_targets(e.db, "momentum", {"AAA": 1.0}, cash=1000.0)
+    eng, mgr = build(e)
+    await mgr.tick()
+    assert not e.db.get_kv("sleeve_whole_only:momentum")
+    assert any("rejected" in m for m in logs(e.db))
+
+
+async def test_immediate_sell_reject_does_not_block_buys(e):
+    class RejSell(RecBroker):
+        async def place_order(self, sym, side, qty, px, coid, trading_session=None, **kw):
+            if side == "SELL":
+                raise BrokerError("order refused")
+            return await super().place_order(sym, side, qty, px, coid, trading_session, **kw)
+    e.broker.__class__ = RejSell
+    e.broker.calls, e.broker.fail_amount = [], {}
+    e.broker.prices = {"AAA": 100.0, "BBB": 50.0}
+    seed_targets(e.db, "momentum", {"BBB": 1.0}, cash=0.0)
+    e.db.set_sleeve_holding("momentum", "AAA", "stock", 2, 100.0)
+    eng, mgr = build(e)
+    sent = await mgr._send_chunks("momentum", "AAA", "SELL", 2, 100.0, "t", full_exit=True)
+    assert sent == 0
+
+
+async def test_async_rejected_subminimum_sell_remainder_written_off(e):
+    e.broker.prices = {"AAA": 50.0}
+    seed_targets(e.db, "momentum", {"AAA": 1.0}, cash=0.0)
+    eng, mgr = build(e)
+    e.db.set_sleeve_holding("momentum", "AAA", "stock", 0.0, 50.0)
+    oid = e.db.add_sleeve_order("momentum", "AAA", "stock", "SELL", 0.05, 50.0, "c1", status="working")
+    row = e.db.sleeve_orders("momentum", 5)[0]
+    mgr._finish(row, "rejected", "broker status REJECTED")
+    assert not any(h["symbol"] == "AAA" and h["qty"] > 0 for h in e.db.sleeve_holdings("momentum"))
+    assert any("below Webull's $5 minimum" in m for m in logs(e.db))
+    # a normal-size rejected sell is still restored
+    e.db.add_sleeve_order("momentum", "AAA", "stock", "SELL", 0.5, 50.0, "c2", status="working")
+    mgr._finish(e.db.sleeve_orders("momentum", 1)[0], "rejected", "x")
+    assert {h["symbol"]: h["qty"] for h in e.db.sleeve_holdings("momentum")}["AAA"] == pytest.approx(0.5)

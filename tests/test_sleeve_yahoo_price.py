@@ -126,10 +126,49 @@ def test_after_close_yesterday_row_returned(monkeypatch):
     assert data.last_prices(["AAPL"]) == {"AAPL": 100.0}
 
 
-def test_rebalance_step_one_forced_prefetch():
-    from app.sleeves.rebalance_ops import RebalanceMixin
-    import inspect
-    assert "force=True" in inspect.getsource(RebalanceMixin._rebalance_step)
+async def test_rebalance_step_one_forced_prefetch(tmp_path, monkeypatch):
+    import time
+    from tests.test_sleeve_manager import FakeBroker, FakeEngine, SleeveManager, make_settings, seed_targets, at
+    from app.db import DB
+    from app.market import set_test_time
+    at("2026-12-01", "11:00")
+    db = DB(tmp_path / "t.db", "mock", None, None)
+    try:
+        broker = FakeBroker()                     # no prices: broker gives nothing
+        eng = FakeEngine(make_settings(sleeve_momentum_enabled=True, sleeve_price_fallback_yahoo=True,
+                                       sleeve_min_trade_usd=5.0), db, broker)
+        mgr = SleeveManager(eng)
+        seed_targets(db, "momentum", {"A": 0.5, "B": 0.5}, cash=1000.0)
+        db.set_sleeve_holding("momentum", "C", "stock", 2, 10.0)
+        stamp = time.monotonic()
+        mgr._yahoo_cache = {s: (10.0, stamp) for s in "ABC"}     # fresh but stale-priced
+        calls = []
+
+        def lp(syms, at=None):
+            calls.append(set(syms))
+            return {s: 20.0 for s in syms}
+        monkeypatch.setattr(data, "last_prices", lp)
+        snap = {"last": {}, "raw_qty": {}, "options": {}, "net_liq": None, "cash": None,
+                "mv_px": {}, "stale": False}
+        await mgr._rebalance_step("momentum", {"momentum": {"equity": 1020.0}}, snap)
+        assert calls == [{"A", "B", "C"}]
+        assert snap["last"]["A"] == 20.0
+        assert broker.placed and all(abs(o["px"] - 20.0) < 0.1 for o in broker.placed)
+    finally:
+        set_test_time(None)
+        db.close()
+
+
+def test_download_flags(monkeypatch):
+    seen = {}
+
+    def dl(*a, **k):
+        seen.update(k)
+        return pd.DataFrame()
+    import yfinance
+    monkeypatch.setattr(yfinance, "download", dl)
+    data.last_prices(["BRK.B"])
+    assert seen["auto_adjust"] is False and seen["ignore_tz"] is True
 
 
 def test_force_ignores_positive_cache(monkeypatch):

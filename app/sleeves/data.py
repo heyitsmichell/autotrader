@@ -15,6 +15,16 @@ log = logging.getLogger("app.sleeves")
 SP500_FILE = Path(__file__).with_name("sp500.txt")
 
 
+def to_yahoo(sym: str) -> str:
+    """Yahoo spells share classes with a dash (BRK-B)."""
+    return str(sym).upper().replace(".", "-")
+
+
+def to_broker(sym: str) -> str:
+    """Webull spells share classes with a dot (BRK.B); sleeves use this form everywhere but Yahoo downloads."""
+    return str(sym).upper().replace("-", ".")
+
+
 def sp500_symbols() -> list[str]:
     return [ln.strip().upper() for ln in SP500_FILE.read_text(encoding="utf-8").splitlines()
             if ln.strip() and not ln.startswith("#")]
@@ -70,11 +80,11 @@ def last_prices(symbols: list[str], at=None) -> dict[str, float]:
     """
     import yfinance as yf
     from .. import market
-    syms = sorted({str(x).upper() for x in symbols})
+    syms = sorted({to_yahoo(x) for x in symbols})
     if not syms:
         return {}
     raw = yf.download(syms, period="5d", interval="1d", auto_adjust=False, progress=False,
-                      threads=True, group_by="column")
+                      ignore_tz=True, threads=True, group_by="column")
     if raw is None or raw.empty:
         return {}
     close = raw["Close"] if isinstance(raw.columns, pd.MultiIndex) else raw[["Close"]].rename(
@@ -93,7 +103,7 @@ def last_prices(symbols: list[str], at=None) -> dict[str, float]:
             continue
         v = float(col.iloc[-1])
         if v > 0:
-            out[sym] = v
+            out[to_broker(sym)] = v
     return out
 
 

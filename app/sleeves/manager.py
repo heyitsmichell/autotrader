@@ -77,6 +77,31 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
         ids = self.enabled_ids()
         return ids[0] if len(ids) == 1 else None
 
+    def _sole_external_flow(self, sole: str, broker_cash: float, pre_cash: float | None) -> None:
+        """Sole mode: USD cash that moved without the strategy (the user's own trades, a conversion)
+        is an external flow, not P&L. Detected on a tick with no open sleeve order and no booked fill
+        (the ledger cash is then exactly the expected cash); start capital and peak shift with it."""
+        if pre_cash is None or not self.db.get_kv(f"sleeve_sole_init:{sole}"):
+            return
+        st = self.db.sleeve_state(sole) or {}
+        ledger = round(float(st.get("cash") or 0.0), 2)
+        if abs(ledger - pre_cash) > 0.005 or self.db.sleeve_orders(sole, 20, OPEN_STATUSES):
+            return                              # a fill/fee was booked or an order is open: plain sync
+        diff = round(broker_cash - ledger, 2)
+        equity = float((self.last_values.get(sole) or {}).get("equity") or 0.0) or (
+            ledger + float(st.get("invested") or 0.0))
+        if abs(diff) <= max(5.0, 0.01 * max(equity, 0.0)):
+            return
+        day = now_et().date().isoformat()
+        with self.db.transaction():
+            self._shift_capital(sole, diff)
+            flows = list(self.db.get_kv("sleeve_flows") or [])
+            flows.append({"day": day, "key": sole, "amount": diff})
+            self.db.set_kv("sleeve_flows", flows)
+        text = f"external USD cash change ${diff:+,.2f} (not strategy P&L)"
+        self._event(sole, "flow", text)
+        self.db.log("warn", f"Sleeve {sole}: {text}", alert=True)
+
     def _once_per_day(self, key: str) -> bool:
         day = now_et().date().isoformat()
         if self.db.get_kv(key) == day:
@@ -90,6 +115,10 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
         self._ensure_states()
         self._check_kill_switch()
         self._check_settings_once()
+        pre_cash = None
+        _sole = self.sole_sleeve()
+        if _sole:
+            pre_cash = round(float((self.db.sleeve_state(_sole) or {}).get("cash") or 0.0), 2)
         await self.sync_orders()
         if not self.s.swing_enabled and len(self.enabled_ids()) != 1:
             if self._once_per_day("sleeves_sole_warned"):
@@ -107,17 +136,19 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
             if snap.get("net_liq") is None or snap.get("cash") is None:
                 return
             if not snap.get("stale"):           # a stale (last-good) balance must not overwrite the ledger
+                self._sole_external_flow(sole, float(snap["cash"]), pre_cash)
                 self.db.upsert_sleeve_state(sole, cash=round(float(snap["cash"]), 2))
+        values = self._value(snap)
+        if sole and sole in values:
+            # The sole sleeve's equity is its cash (synced to the broker's cash above) plus the value
+            # of its OWN holdings. Broker net liq is deliberately not used: it also counts positions
+            # the bot does not own (e.g. the user's own option), which are ignored here. A withdrawal
+            # still shows as a drawdown; run the rebase after withdrawing cash.
+            eq0 = round(float(values[sole]["equity"]), 2)
             if not self.db.get_kv(f"sleeve_sole_init:{sole}"):
-                nl0 = round(float(snap["net_liq"]), 2)
-                self.db.upsert_sleeve_state(sole, start_capital=nl0, peak_equity=nl0,
+                self.db.upsert_sleeve_state(sole, start_capital=eq0, peak_equity=eq0,
                                             start_date=now_et().date().isoformat())
                 self.db.set_kv(f"sleeve_sole_init:{sole}", True)
-        values = self._value(snap)
-        if sole and sole in values and snap.get("net_liq") is not None:
-            # the sole sleeve owns the account: its equity is the broker's net liq. NOTE a withdrawal
-            # therefore shows as a drawdown; run the rebase after withdrawing cash.
-            values[sole]["equity"] = round(float(snap["net_liq"]), 2)
         self.last_values = values
         short = self.capital_shortfall(snap.get("net_liq"))
         if short:

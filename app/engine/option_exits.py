@@ -209,6 +209,11 @@ class OptionExitManager:
 
     # -- reading what is held --------------------------------------------------
     async def held_options(self) -> list[HeldOption]:
+        if not getattr(self.s, "swing_enabled", True):
+            # swing off: the account is not ours alone; options held there (e.g. bought in the
+            # Webull app) are foreign and must never be armed, exited, stopped or flattened.
+            self._positions_ok = False
+            return []
         text = await self.broker.positions_text()
         # an empty/"No data" reply must not be read as "every option closed" by outcome recording
         self._positions_ok = bool(text and text.strip() and not text.lstrip().startswith("No data"))

@@ -63,11 +63,21 @@ def _yahoo_last(sym: str) -> float | None:
     """Latest Yahoo price (today's in-progress bar; nothing off yesterday's close during the session)."""
     try:
         from app.sleeves import data
-        v = data.last_prices([sym]).get(sym.upper())
+        key = data.to_broker(sym)
+        v = data.last_prices([key]).get(key)
         return float(v) if v and v > 0 else None
     except Exception as e:  # noqa: BLE001
         print(f"(Yahoo price lookup failed: {e})")
         return None
+
+
+async def _balance_snap(broker) -> dict:
+    """USD cash / buying power now (learn whether SG 'Cash Balance' moves at fill or at settlement)."""
+    try:
+        b = parse_balance(await broker.balance_text())
+        return {"cash": b.get("cash"), "buying_power": b.get("buying_power")}
+    except Exception as e:  # noqa: BLE001
+        return {"error": str(e)}
 
 
 def _decimals_of(x: float) -> int:
@@ -153,7 +163,8 @@ def _write_log(record: dict) -> Path | None:
 
 
 async def _run(args, s, input_fn, broker_factory, record: dict) -> int:
-    sym = args.symbol.upper()
+    from app.sleeves.data import to_broker
+    sym = to_broker(args.symbol)
     amount = round(float(args.amount), 2)
     broker = broker_factory(s)
     try:
@@ -183,6 +194,8 @@ async def _run(args, s, input_fn, broker_factory, record: dict) -> int:
         print(bal_text)
         print(f"Parsed: cash={bal.get('cash')} buying_power={bal.get('buying_power')} "
               f"net_liq={bal.get('net_liq')}")
+        if bal.get("account_currency"):
+            print(f"Account currency: {bal.get('account_currency')}")
 
         before = float((await broker.positions_raw(fresh=True)).get(sym, 0.0))
         record["position_before"] = before
@@ -232,6 +245,12 @@ async def _run(args, s, input_fn, broker_factory, record: dict) -> int:
         if not args.send:
             print("\nDry run: nothing was sent. Re-run with --send to place the real test orders.")
             return 0
+
+        bp = bal.get("buying_power")
+        if bp is not None and float(bp) < float(amount):
+            print(f"refused: parsed USD buying power {float(bp):,.2f} is below the test amount "
+                  f"${float(amount):g}. Nothing was sent.")
+            return 2
 
         # ---- Step 2: BUY by dollar amount ---------------------------------------------------
         want = f"BUY ${amount:g} {sym} LIVE"
@@ -294,6 +313,8 @@ async def _run(args, s, input_fn, broker_factory, record: dict) -> int:
                 delta = round(hq, 6)
                 print(f"Position read did not show the shares; using the BUY history filled qty {delta}.")
         record["position_after_buy"] = after
+        record["balance_after_buy"] = await _balance_snap(broker)
+        print(f"Balance after BUY fill: {record['balance_after_buy']}")
         record["delta"] = delta
         print(f"Position in {sym} after BUY: {after} (delta {delta})")
         if delta <= 0:
@@ -337,6 +358,9 @@ async def _run(args, s, input_fn, broker_factory, record: dict) -> int:
                 print(f"Cancel failed: {e}  -> check the Webull app NOW.")
         elif outcome == "filled":
             summary["sell_filled"] = True
+
+        record["balance_after_sell"] = await _balance_snap(broker)
+        print(f"Balance after SELL fill: {record['balance_after_sell']}")
 
         # ---- Step 6: final state ----------------------------------------------------------
         final = float((await broker.positions_raw(fresh=True)).get(sym, 0.0))

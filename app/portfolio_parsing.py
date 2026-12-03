@@ -40,12 +40,65 @@ def balance_is_empty(b: dict | None) -> bool:
     return all(not (b.get(k) or 0) for k in ("net_liq", "cash", "market_value", "buying_power"))
 
 
-def parse_balance(text: str) -> dict:
+def _parse_flat(text: str) -> dict:
     out: dict = {}
     for key, label in BALANCE_FIELDS.items():
         m = re.search(rf"^\s*{re.escape(label)}:\s*(\S+)", text, re.M)
         if m:
             out[key] = m.group(1) if key == "currency" else _num(m.group(1))
+    return out
+
+
+_SECTION = re.compile(r"^\s*---\s*([A-Za-z]{3})\s*---\s*$", re.M)
+_SECTION_FIELDS = {
+    "cash": "Cash Balance", "buying_power": "Buying Power", "market_value": "Market Value",
+    "unrealized": "Unrealized P&L", "settled_cash": "Settled Cash",
+    "unsettled_cash": "Unsettled Cash", "available_withdrawal": "Available Withdrawal",
+}
+
+
+def _usd_section(text: str) -> dict | None:
+    """Fields of the '--- USD ---' block of a multi-currency account balance, or None."""
+    marks = list(_SECTION.finditer(text))
+    for i, m in enumerate(marks):
+        if m.group(1).upper() != "USD":
+            continue
+        body = text[m.end(): marks[i + 1].start() if i + 1 < len(marks) else len(text)]
+        sec = {}
+        for key, label in _SECTION_FIELDS.items():
+            mm = re.search(rf"^\s*{re.escape(label)}:\s*(\S+)", body, re.M)
+            if mm:
+                sec[key] = _num(mm.group(1))
+        return sec if sec.get("cash") is not None else None
+    return None
+
+
+def parse_balance(text: str) -> dict:
+    out = _parse_flat(text)
+    # only a real multi-currency text (2+ sections, or an account currency other than USD); a US
+    # account with a single USD section keeps the flat parse (identical to before)
+    multi = (len(_SECTION.findall(text)) >= 2 or (out.get("currency") not in (None, "USD")
+                                                   and _SECTION.search(text) is not None))
+    if multi and re.search(r"^\s*Net Liquidation:", text, re.M | re.I):
+        multi = False            # a real Net Liquidation line: a single-currency (flat) text
+    usd = _usd_section(text) if multi else None
+    if usd is not None:
+        # Multi-currency account (Webull Singapore): the header and the first 'Buying Power:' are
+        # in the account currency / the first section (HKD), but the sleeves trade US stocks, so
+        # every figure is the USD section's. The account-total lines are kept as account_*.
+        # net_liq is USD cash + USD market value; it is NOT flagged net_liq_derived (that flag
+        # makes the supervisor's money triggers ignore the balance), `multi_currency` marks it.
+        acct = out
+        out = {"currency": "USD", "account_currency": acct.get("currency"),
+               "account_total_cash": acct.get("cash"), "multi_currency": True}
+        out.update(usd)
+        out["net_liq"] = round((usd.get("cash") or 0) + (usd.get("market_value") or 0), 2)
+        return out
+    if multi:
+        # multi-currency text without a usable USD section: the flat figures are account-currency
+        # (e.g. SGD) totals, never USD. Fail closed: no cash / buying power / net liq at all.
+        ccy = out.get("currency")
+        return {"currency": ccy, "account_currency": ccy, "multi_currency": True}
     if out.get("net_liq") is None and out.get("cash") is not None:
         out["net_liq"] = (out.get("cash") or 0) + (out.get("market_value") or 0)
         out["net_liq_derived"] = True   # S7: not a real Net Liquidation; money triggers ignore it

@@ -58,10 +58,14 @@ class FlattenMixin(_Host):
         n = 0
         unconfirmed: set[str] = set()       # cancels with no confirmation: the order may be live
         sleeve_closing = self._sleeve_closing_coids()
+        own_only = not getattr(self.s, "swing_enabled", True)
+        known = self.db.known_client_order_ids() if own_only else set()
         for o in parse_orders(await self.broker.open_orders_text()):
             st = (o.get("status") or "").upper()
             if not (st in ACTIVE or st.startswith(("PENDING", "PARTIAL"))):
                 continue
+            if own_only and o.get("client_order_id") not in known:
+                continue                    # swing off: foreign orders (owner's) are never cancelled
             if o.get("client_order_id") in sleeve_closing:
                 continue                    # S10: sleeve exits (BUY_TO_CLOSE / SELL) stay
                 # NOTE: sleeve HOLDINGS are left alone by flatten (separate strategies)
@@ -151,6 +155,10 @@ class FlattenMixin(_Host):
                     self.db.log("error", msg)
                     result["errors"].append(msg)
                     return result
+                if not getattr(self.s, "swing_enabled", True):
+                    self.db.log("info", "Flatten: swing engine is off; strategy shares and your own "
+                                        "positions are left alone (sell them in the Webull app if needed)")
+                    held = {}
                 for sym, qty in sorted(held.items()):
                     w = working.get(sym, 0)
                     if w > 0:
@@ -360,6 +368,8 @@ class FlattenMixin(_Host):
 
     async def _flatten_options(self, actor: str, reason: str, result: dict) -> None:
         """Close every held option at a marketable limit as part of a flatten."""
+        if not getattr(self.s, "swing_enabled", True):
+            return                  # swing off: options on the account are the owner's
         try:
             closed = await self.option_exits.close_all(f"flatten: {reason}", actor=actor)
         except Exception as e:  # noqa: BLE001 - options must not stop the equity flatten result

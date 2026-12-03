@@ -20,7 +20,8 @@ class RebalanceMixin:
         meta = _meta(st)
         month = now_et().strftime("%Y-%m")
         if meta.get("targets_month") == month and meta.get("targets") is not None:
-            return meta["targets"]
+            from . import data as _d
+            return {_d.to_broker(k): v for k, v in meta["targets"].items()}
         if time.monotonic() < self._retry_after.get(sid, 0):
             return None
         from . import data
@@ -43,6 +44,7 @@ class RebalanceMixin:
             self.db.log("warn", f"Sleeve {sid}: could not compute targets (price history missing); "
                                 "retrying in 30 min")
             return None
+        tg = {data.to_broker(k): v for k, v in tg.items()}   # Webull spells BRK-B as BRK.B
         meta.update({"targets": tg, "targets_month": month, "passes": 0,
                      "targets_at": now_utc().isoformat(timespec="seconds")})
         self.db.upsert_sleeve_state(sid, meta=meta)
@@ -108,7 +110,8 @@ class RebalanceMixin:
             self.db.upsert_sleeve_state(sid, meta=meta)
             sent = 0
             for sym, side, qty in sells:
-                sent += await self._send_chunks(sid, sym, side, qty, prices[sym], "rebalance")
+                sent += await self._send_chunks(sid, sym, side, qty, prices[sym], "rebalance",
+                                                full_exit=sym not in tg)
             if sent:
                 self._live_rebalance_alert(sid, trades, prices)
             if sent or not frac:
@@ -148,7 +151,7 @@ class RebalanceMixin:
                 usd = math.floor(qty * scale * prices[sym] * 100 + 1e-6) / 100
                 if usd >= max(float(self.s.sleeve_fractional_min_usd),
                               min(self.s.sleeve_min_trade_usd, budget)):
-                    placed += await self._send_amount(sid, sym, usd, prices[sym], "rebalance")
+                    placed += await self._send_split_buy(sid, sym, usd, prices[sym], "rebalance")
                 continue
             q = int(math.floor(qty * scale))
             if q >= 1 and q * prices[sym] >= min(self.s.sleeve_min_trade_usd, budget):
@@ -253,10 +256,28 @@ class RebalanceMixin:
                 placed += 1
         return placed
 
-    async def _send_chunks(self, sid: str, sym: str, side: str, qty: float, price: float, why: str) -> int:
+    async def _send_split_buy(self, sid: str, sym: str, usd: float, price: float, why: str) -> int:
+        """Webull fractional rules: whole shares as a normal order, the remainder (< one share,
+        >= the minimum) as one AMOUNT order; a remainder below the minimum is skipped."""
+        s = self.s
+        whole, rest = rebalance.split_buy(usd, price, float(getattr(s, "market_notional_buffer_pct", 0) or 0),
+                                          float(s.sleeve_fractional_min_usd))
+        placed = 0
+        if whole >= 1:
+            placed += await self._send_chunks(sid, sym, "BUY", whole, price, why)
+        if rest:
+            placed += await self._send_amount(sid, sym, rest, price, why)
+        return placed
+
+    async def _send_chunks(self, sid: str, sym: str, side: str, qty: float, price: float, why: str,
+                           full_exit: bool = False) -> int:
         s = self.s
         cap_usd = self._cap_usd()
         unit = price * (1 + 2 * OFFSET_BPS / 1e4)
+        if (side == "BUY" and s.sleeve_fractional
+                and getattr(s, "sleeve_fractional_order_type", "limit") == "market"):
+            # the OrderGuard prices a MARKET order at last x 1.001 x (1 + buffer): size chunks to match
+            unit *= 1 + float(getattr(s, "market_notional_buffer_pct", 0) or 0) / 100
         if side == "BUY" and cap_usd and unit > cap_usd:
             # one share already breaks MAX_ORDER_USD: the guard would refuse every piece
             self.db.log("warn", f"Sleeve {sid}: cannot buy {sym} at ~${unit:,.2f}/share with MAX_ORDER_USD="
@@ -265,25 +286,34 @@ class RebalanceMixin:
         if side == "SELL" and s.sleeve_fractional:
             dec = int(s.sleeve_fractional_decimals)
             unit = price                        # a sell limit sits below the reference price
-            if s.sleeve_fractional_sell == "split":
-                whole = int(math.floor(qty + 1e-9))
-                parts = [float(q) for q in rebalance.chunks(whole, unit, cap_usd, s.max_order_qty)] if whole else []
-                rest = rebalance.floor_dec(qty - whole, dec)
-                if rest > 0:
-                    parts += rebalance.frac_chunks(rest, unit, cap_usd, s.max_order_qty, dec)
-            else:
-                parts = rebalance.frac_chunks(qty, unit, cap_usd, s.max_order_qty, dec)
+            # Webull: whole shares as normal orders, the fractional rest (< 1 share) as its own order.
+            # "qty" and "split" behave the same (a fractional order must be <= 1 share).
+            whole, rest, below = rebalance.split_sell(qty, price, dec, full_exit,
+                                                      float(s.sleeve_fractional_min_usd))
+            parts = [float(q) for q in rebalance.chunks(whole, unit, cap_usd, s.max_order_qty)] if whole else []
+            if rest > 0:
+                parts += rebalance.frac_chunks(rest, unit, cap_usd, s.max_order_qty, dec)
             if not parts:
                 self._warn_once(sid, f"Sleeve {sid}: cannot size a {sym} sell of {qty} (order caps too small)")
                 return 0
             n = 0
             for q in parts:
-                if await self._place_stock(sid, sym, side, int(q) if abs(q - round(q)) < 1e-9 else q, price, why):
+                is_rest = rest > 0 and q == parts[-1] and abs(q - round(q)) > 1e-9
+                oid = await self._place_stock(sid, sym, side, int(q) if abs(q - round(q)) < 1e-9 else q, price, why)
+                row = next((o for o in self.db.sleeve_orders(sid, 20, ("rejected",)) if o["id"] == oid), None)                     if oid else None
+                if oid and not row:             # an order rejected on the spot must not block the buys
                     n += 1
+                if oid and is_rest and below:
+                    if row:                     # refused: below Webull's minimum, cannot be sold from here
+                        self._adjust_holding(sid, sym, -q, None)
+                        self.db.log("warn", f"Sleeve {sid}: fractional remainder {sym} {q:g} shares "
+                                            f"(${q * price:,.2f}) below Webull's $5 minimum; "
+                                            "sell it in the Webull app", alert=True)
             return n
         whole = int(math.floor(qty + 1e-9))
         n = 0
         for q in rebalance.chunks(whole, unit, cap_usd, s.max_order_qty):
-            if await self._place_stock(sid, sym, side, int(q), price, why):
+            oid = await self._place_stock(sid, sym, side, int(q), price, why)
+            if oid and not any(o["id"] == oid for o in self.db.sleeve_orders(sid, 20, ("rejected",))):
                 n += 1
         return n
