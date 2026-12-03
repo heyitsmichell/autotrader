@@ -55,6 +55,7 @@ export default function SleeveDetail({ api, sleeves, id, onSelect, middle, onCon
     </div>
     <p className={css["rule"]}><i className={css["chip"]} style={{ background: sleeveColor(sel.id, sel.color_slot) }}/>
       {sel.description}</p>
+    {sel.target != null && <p className={css["rule"]}>Now {money(sel.equity)} · target {money(sel.target)}{sel.target_note ? ` · ${sel.target_note}` : ""}</p>}
     {middle}
     {err && <p className={css["muted"]}>{err}</p>}
     {!d && !err && <p className={css["muted"]}>Loading…</p>}

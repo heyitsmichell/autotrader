@@ -54,6 +54,13 @@ RUN_STUCK_SECONDS = 600.0        # S15: reconnect even with engine.running after
 CONFIRM_READINGS = 2             # S7: consecutive readings before a money trip / peak raise
 
 
+def _after_era(snaps: list[dict], era_start: str | None) -> list[dict]:
+    """Snapshots taken after the re-base day (an external cash change breaks older comparisons)."""
+    if not era_start:
+        return snaps
+    return [r for r in snaps if str(r["ts"])[:10] > era_start]
+
+
 class Supervisor:
     def __init__(self, settings: Settings, db: DB, broker: Broker, engine: Engine,
                  portfolio: Portfolio, alerts: Alerts, learner: Learner | None = None) -> None:
@@ -405,6 +412,7 @@ class Supervisor:
         s = self.s
         since = (now_utc() - timedelta(days=s.spy_benchmark_window_days)).isoformat(timespec="seconds")
         snaps = [r for r in self.db.equity(since) if r.get("net_liq")]
+        snaps = _after_era(snaps, (self.db.get_kv("sleeves_era") or {}).get("start"))
         if len(snaps) < 2:
             return None
         start_ts, end_ts = snaps[0]["ts"], snaps[-1]["ts"]

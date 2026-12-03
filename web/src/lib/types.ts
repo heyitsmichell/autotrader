@@ -592,7 +592,8 @@ export interface OptionsModelResponse {
 /* ---- Strategies tab (sleeves) ---- */
 export interface Sleeve {
   id: string; name: string; color_slot: number; description: string;
-  status: "active" | "paused" | "disabled" | "waiting"; status_reason: string | null;
+  status: "active" | "paused" | "disabled" | "waiting" | "on hold"; status_reason: string | null;
+  target?: number | null; target_note?: string | null;
   start_capital: number | null; start_date: string | null; equity: number | null; cash: number | null;
   invested: number | null; invested_pct: number | null; day_pnl: number | null; day_pnl_pct: number | null;
   total_return_pct: number | null; peak_equity: number | null;
@@ -603,7 +604,7 @@ export interface Sleeve {
 }
 export interface SleevesPayload {
   enabled: boolean; as_of?: string; benchmark?: string;
-  account?: { net_liq: number | null; day_pnl: number | null; target_per_sleeve: number; sleeves_equity: number | null };
+  account?: { net_liq: number | null; day_pnl: number | null; target_per_sleeve?: number | null; sleeves_equity: number | null };
   last_error?: string | null;
   sleeves: Sleeve[];
 }

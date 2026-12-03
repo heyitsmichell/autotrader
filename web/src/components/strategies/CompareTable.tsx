@@ -17,6 +17,7 @@ const tone = (v: number | null | undefined) => (v == null || v === 0 ? "" : v > 
 const signedCell = (text: string, v: number | null | undefined) => <span className={tone(v)}>{text}</span>;
 
 function StatusMark({ s }: { s: Sleeve }) {
+  if (s.status === "on hold") return <Mark tone="warn" title={s.status_reason ?? undefined}>On hold</Mark>;
   if (s.status === "paused") return <Mark tone="warn" title={s.status_reason ?? undefined}>Paused</Mark>;
   if (s.status === "disabled") return <Mark tone="neutral" title={s.status_reason ?? undefined}>Disabled</Mark>;
   if (s.status === "waiting") return <Mark tone="neutral" title={s.status_reason ?? undefined}>Waiting</Mark>;
@@ -44,6 +45,8 @@ const liveSharpe = (s: Sleeve): ReactNode => {
 
 const ROWS: Row[] = [
   { label: "Equity", cell: s => money(s.equity) },
+  { label: "Target", cell: s => s.target == null ? "—" : <>{money(s.target)}{s.equity != null && s.target ? <span className={css["muted"]}> ({pct((s.equity / s.target - 1) * 100)} vs target)</span> : null}</> },
+  { label: "Path to target", cell: s => <span className={css["reason"]}>{s.target_note || "—"}</span> },
   { label: "Return since start", cell: s => signedCell(pct(s.total_return_pct), s.total_return_pct) },
   { label: "Day P&L", cell: s => signedCell(`${money(s.day_pnl, { sign: true })} (${pct(s.day_pnl_pct)})`, s.day_pnl) },
   { label: "Drawdown from peak", cell: s => <>{pct(s.drawdown_pct)}<Meter s={s}/></> },

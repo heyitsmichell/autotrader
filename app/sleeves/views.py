@@ -12,7 +12,11 @@ class ViewsMixin:
         v = values.get(d.id) or {}
         eq = v.get("equity")
         enabled = s.sleeves_enabled and (d.id == "swing" or d.id in self.enabled_ids())
-        start = float(st.get("start_capital") or (s.sleeve_start_capital if d.id != "swing" else 0) or 0)
+        s0 = st.get("start_capital")
+        if d.id == "swing":
+            start = float(s0 or 0)
+        else:
+            start = float(s0) if s0 is not None else float(s.sleeve_start_capital or 0)
         series = [r for r in self.db.sleeve_equity_series(400) if r.get(d.id) is not None]
         if d.id == "swing" and not start:
             from .. import results
@@ -75,3 +79,38 @@ class ViewsMixin:
                      "vol": round(vol, 1) if vol is not None else None},
         }
 
+
+    # ------------------------------------------------------------------ targets
+    def target_equity_from(self, net_liq: float | None) -> float | None:
+        """Every sleeve (swing included) aims for net liq / (enabled non-swing sleeves + 1)."""
+        if not net_liq or net_liq <= 0 or not self.s.sleeves_enabled:
+            return None
+        return round(net_liq / (len(self.enabled_ids()) + 1), 2)
+
+    def _add_target(self, x: dict, tgt: float | None) -> None:
+        x["target"], x["target_note"] = None, None
+        eq = x.get("equity")
+        if tgt is None or x.get("status") == "disabled" or eq is None:
+            if tgt is not None and x.get("status") != "disabled":
+                x["target"] = tgt
+            return
+        x["target"] = tgt
+        sid, nxt = x["id"], x.get("next_rebalance")
+        if abs(eq - tgt) <= 0.02 * tgt:
+            note = "at target"
+        elif eq > tgt:
+            if sid == "putwrite":
+                held_put = any(h["kind"] == "option" for h in self.db.sleeve_holdings("putwrite"))
+                note = (f"moves to target at the {nxt} put expiry" if held_put
+                        else "moves to target when the next put is sold")
+            elif sid == "swing":
+                note = "account remainder"
+            else:
+                note = f"moves to target at the {nxt} rebalance"
+        elif sid == "vaa":
+            note = "funded from cash freed by strategies above target, then buys"
+        elif sid == "swing":
+            note = "grows from freed cash that VAA does not need"
+        else:
+            note = "below target; not topped up (only VAA and swing receive freed cash)"
+        x["target_note"] = note

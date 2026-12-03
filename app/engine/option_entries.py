@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+import time
 from datetime import date, datetime, timedelta
 from statistics import NormalDist
 
@@ -72,6 +73,14 @@ class OptionEntriesMixin(_Host):
                 seen.pop(old, None)
         if key in bucket:
             return
+        if key and key[-1] in ("paused", "rejected", "bp"):
+            # the same refusal repeats every run: log it once per 30 min across runs
+            norm = re.sub(r"[\d.$%,+-]+", "#", line)
+            last = self.__dict__.setdefault("_opt_entry_last", {})
+            t = time.monotonic()
+            if norm in last and t - last[norm] < 30 * 60:
+                return
+            last[norm] = t
         bucket.add(key)
         self.db.log("info", line)
 
@@ -98,6 +107,16 @@ class OptionEntriesMixin(_Host):
         if n > 0 and (since_open < n or to_close < n):
             self._entry_skip(run_id, ("edge",),
                              f"Option entries skipped: within {n} minutes of the open or close")
+            return 0
+
+        if (why := self.opening_block_reason(True)):
+            self._entry_skip(run_id, ("paused",), f"Option entries skipped: {why}")
+            return 0
+        try:
+            bp = await self._swing_buying_power("option")
+        except ValueError as e:
+            self._entry_skip(run_id, ("bp",),
+                             f"Option entries skipped: could not verify option buying power ({e})")
             return 0
 
         # --- what is already held / pending on options ---
@@ -170,8 +189,19 @@ class OptionEntriesMixin(_Host):
                 continue
             if p is None:
                 continue
+            if bp is not None:
+                from .execution import OPTION_FEE    # lazy: execution imports this module's mixin
+                n_fit = int(max(0.0, bp) // (p["limit_price"] * 100 + OPTION_FEE))
+                if n_fit < 1:
+                    self._entry_skip(run_id, (sym, "bp"),
+                                     f"{sym} call skipped: option buying power ${max(0.0, bp):,.2f} "
+                                     f"is below one contract (${p['limit_price'] * 100:,.0f})")
+                    continue
+                p["quantity"] = min(p["quantity"], n_fit)
             res = await self._on_proposal(run_id, p)
             if res.startswith("ACCEPTED"):
+                if bp is not None:
+                    bp -= p["quantity"] * (p["limit_price"] * 100 + OPTION_FEE)
                 accepted += 1
                 open_count += 1
                 placed_today += 1

@@ -81,6 +81,9 @@ _FUNDS_TOKENS = ("buying_power", "buying power", "insufficient_fund", "insuffici
                  "trading bp", "withdrawable amount")
 
 
+_OPTION_LEVEL_TOKENS = ("option_strategy_level", "strategy_level_can_not")
+
+
 def _funds_rejection(e: BrokerError) -> bool:
     """True when the broker refused an order for lack of funds, e.g. Webull
     ``[OPENAPI_NIGHT_DAY_BUYING_POWER_INSUFFICIENT_FOR_CASH] Insufficient 24H Trading BP``."""
@@ -89,7 +92,8 @@ def _funds_rejection(e: BrokerError) -> bool:
 
 
 def classify_order_error(e: BrokerError) -> str:
-    """Classify a failed order call: "transport" (no reply), "rate_limit", "funds" (not enough
+    """Classify a failed order call: "transport" (no reply), "rate_limit", "option_level" (the account's option strategy level
+    does not allow the order; pauses option opening for the day), "funds" (not enough
     buying power), "session", "auth", or "order_rejected" (a definite price/size style
     rejection). Only "order_rejected" counts toward the consecutive-failure kill; "funds" and
     "session" pause new opening orders until the session phase changes instead."""
@@ -99,6 +103,8 @@ def classify_order_error(e: BrokerError) -> str:
         return "transport"
     if is_rate_limited(msg):
         return "rate_limit"
+    if any(t in msg.lower() for t in _OPTION_LEVEL_TOKENS):
+        return "option_level"
     if _funds_rejection(e):
         return "funds"
     if _session_rejection(e):

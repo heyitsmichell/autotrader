@@ -24,16 +24,7 @@ def results_trades(request: Request, strategy: str = "all", days: int = 90,
 def results_pnl(request: Request, days: int = 90):
     if not 1 <= days <= 3650:
         raise HTTPException(400, "days must be 1..3650")
-    s = request.app.state.settings
-    enabled_sleeves = [sid for sid, key in (("momentum", "sleeve_momentum_enabled"),
-                                            ("putwrite", "sleeve_putwrite_enabled"),
-                                            ("vaa", "sleeve_vaa_enabled"))
-                       if s.sleeves_enabled and getattr(s, key)]
-    return results.pnl(request.app.state.db, days,
-                       baseline_date=s.performance_baseline_date,
-                       baseline_net_liq=s.performance_baseline_net_liq,
-                       baseline_sleeve_capital=s.sleeve_start_capital,
-                       enabled_sleeves=enabled_sleeves)
+    return results.pnl(request.app.state.db, days)
 
 
 @router.get("/api/results/round_trips")

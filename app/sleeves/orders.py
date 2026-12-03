@@ -19,14 +19,18 @@ class OrdersMixin:
             try:
                 buying_power = await _fresh_buying_power(self.s, self.broker)
             except ValueError as exc:
-                self.db.log("warn", f"Sleeve {sid}: BUY {qty} {sym} not sent: {exc}", alert=True)
+                self._warn_once(sid, f"Sleeve {sid}: BUY {qty} {sym} not sent: {exc}")
                 return 0
-            order_value = float(qty) * px
-            if buying_power is not None and order_value > max(0.0, buying_power) + 0.005:
-                self.db.log("warn", f"Sleeve {sid}: BUY {qty} {sym} not sent; current buying power "
-                                    f"${buying_power:,.2f} is below estimated order value ${order_value:,.2f}",
-                            alert=True)
-                return 0
+            if buying_power is not None and float(qty) * px > max(0.0, buying_power) + 0.005:
+                fit = int(max(0.0, buying_power) // px)
+                if fit >= 1 and fit * px >= self.s.sleeve_min_trade_usd:
+                    self.db.log("info", f"Sleeve {sid}: BUY {qty} {sym} reduced to {fit} to fit buying power "
+                                        f"${buying_power:,.2f}")
+                    qty = fit
+                else:
+                    self._warn_once(sid, f"Sleeve {sid}: buys waiting for buying power "
+                                         f"(${buying_power:,.2f} available, {sym} needs ${qty * px:,.2f})")
+                    return 0
         coid = registry.coid_for(sid)
         oid = self.db.add_sleeve_order(sid, sym, "stock", side, qty, px, coid, reason=why)
         if side == "SELL":          # shares leave the sleeve when the sell is sent (see module doc)
@@ -45,6 +49,15 @@ class OrdersMixin:
         self.db.update_sleeve_order(oid, status="working")
         self.db.log("info", f"Sleeve {registry.get(sid).name}: {side} {qty} {sym} @ {px:.2f} ({why})")
         return oid
+
+    def _warn_once(self, sid: str, msg: str) -> None:
+        """Alert the first time per sleeve and ET day; stay quiet afterwards."""
+        day = now_et().date().isoformat()
+        seen = self.__dict__.setdefault("_bp_warned", {})
+        if seen.get(sid) == day:
+            return
+        seen[sid] = day
+        self.db.log("warn", msg, alert=True)
 
     async def _quote(self, sym: str):
         try:

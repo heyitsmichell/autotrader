@@ -17,6 +17,9 @@ BALANCE_FIELDS = {
     # Webull checks overnight (24H) BUYs against withdrawable cash, not Buying Power. UAT
     # prints "N/A" here, which parses to None (unknown).
     "available_withdrawal": "Available Withdrawal",
+    "option_buying_power": "Option Buying Power",
+    "settled_cash": "Settled Cash",
+    "unsettled_cash": "Unsettled Cash",
 }
 ACTIVE = {"SUBMITTED", "PARTIAL_FILLED", "PARTIALLY_FILLED", "WORKING", "NEW", "ACCEPTED"}
 DONE_CANCELLED = {"CANCELLED", "CANCELED", "FAILED", "REJECTED", "EXPIRED"}

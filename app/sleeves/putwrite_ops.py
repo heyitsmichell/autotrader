@@ -6,7 +6,7 @@ from ._common import *  # noqa: F401,F403
 
 class PutWriteMixin:
     # ------------------------------------------------------------------ put-write
-    async def _putwrite_step(self, values: dict, snap: dict) -> None:
+    async def _putwrite_step(self, values: dict, snap: dict, exits_only: bool = False) -> None:
         sid, s = "putwrite", self.s
         today, now = now_et().date(), now_et()
         self.__dict__["_putwrite_prev_cash"] = self.__dict__.get("_putwrite_cash_last")
@@ -35,11 +35,20 @@ class PutWriteMixin:
             if spot and putwrite.should_close(put, spot, today, now):
                 await self._close_put(h, occ)
                 return
-        if puts:
+        if puts or exits_only:
             return
         st = self.db.sleeve_state(sid) or {}
         if st.get("paused") or self.eng.kill_switch or _meta(st).get("cycle_end_day") == today.isoformat():
             return
+        if getattr(self, "capital_hold", None):
+            return
+        retry = self.__dict__.setdefault("_retry_after", {})
+        if time.monotonic() < retry.get("putwrite", 0):
+            return
+        tgt = self.target_equity()
+        if tgt and self._cash("putwrite") > tgt + 1:
+            self.release_cash("putwrite", self._cash("putwrite") - tgt,
+                              "sized to its target before the next put")
         await self._open_put(under, spot, today)
 
     def _settle_expired(self, h: dict, occ: dict, snap: dict) -> None:
@@ -173,18 +182,26 @@ class PutWriteMixin:
         s = self.s
         cap_usd = min([c for c in (s.max_order_usd, getattr(s, "max_order_notional", 0)) if c] or [0])
         closing = intent.endswith("_TO_CLOSE")
+        retry = self.__dict__.setdefault("_retry_after", {})
         if intent == "SELL_TO_OPEN":
             try:
                 buying_power = await _fresh_buying_power(s, self.broker)
             except ValueError as exc:
-                self.db.log("warn", f"Sleeve put-write: {intent} {n} {sym} not sent: {exc}", alert=True)
+                self._warn_once("putwrite", f"Sleeve put-write: {intent} {n} {sym} not sent: {exc}")
+                retry["putwrite"] = time.monotonic() + 3600
                 return
-            collateral = float(n) * float(occ["strike"]) * 100.0
-            if buying_power is not None and collateral > max(0.0, buying_power) + 0.005:
-                self.db.log("warn", f"Sleeve put-write: {intent} {n} {sym} not sent; current buying power "
-                                    f"${buying_power:,.2f} is below cash collateral ${collateral:,.2f}",
-                            alert=True)
-                return
+            per = float(occ["strike"]) * 100.0
+            if buying_power is not None and n * per > max(0.0, buying_power) + 0.005:
+                fit = int(max(0.0, buying_power) // per)
+                if fit >= 1:
+                    self.db.log("info", f"Sleeve put-write: {intent} {n} {sym} reduced to {fit} to fit "
+                                        f"buying power ${buying_power:,.2f}")
+                    n = fit
+                else:
+                    self._warn_once("putwrite", f"Sleeve put-write: put sale waiting for buying power "
+                                                f"(${buying_power:,.2f} available, {sym} needs ${per:,.2f})")
+                    retry["putwrite"] = time.monotonic() + 3600
+                    return
         if not closing and cap_usd and px * 100 > cap_usd:
             self.db.log("warn", f"Sleeve put-write: one contract (${px * 100:,.0f}) exceeds MAX_ORDER_USD="
                                 f"{cap_usd:,.0f}; raise it before enabling sleeves", alert=True)
@@ -204,6 +221,8 @@ class PutWriteMixin:
                 else:
                     self.db.update_sleeve_order(oid, status="rejected", reason=f"{why}; rejected: {e}")
                     self.db.log("warn", f"Sleeve put-write: {intent} {q} {sym} rejected: {e}", alert=True)
+                    if intent == "SELL_TO_OPEN":
+                        retry["putwrite"] = time.monotonic() + 3600
                 return
             self.db.update_sleeve_order(oid, status="working")
             self.db.log("info", f"Sleeve put-write: {intent} {q} {sym} @ {px:.2f} ({why})")

@@ -31,6 +31,7 @@ from .util import (_coid, _is_option_symbol, _session_rejection,
                    classify_order_error, normalize_proposal)
 
 log = logging.getLogger("app.engine")
+OPTION_FEE = 0.65  # broker fee per option contract
 
 
 from typing import TYPE_CHECKING
@@ -54,8 +55,9 @@ class ExecutionMixin(_Host):
                 return not intent.endswith("_TO_CLOSE")
         return str(p.get("side", "BUY")).upper() == "BUY"
 
-    async def _fresh_buying_power(self) -> float | None:
-        """Read buying power directly before a Webull equity BUY; None for non-Webull brokers."""
+    async def _fresh_buying_power(self, kind: str = "stock") -> float | None:
+        """Read buying power directly before a Webull BUY; None for non-Webull brokers.
+        kind="option" is also capped by the broker's Option Buying Power."""
         if getattr(self.s, "broker_mode", "") != "webull":
             return None
         try:
@@ -71,9 +73,102 @@ class ExecutionMixin(_Host):
         # below Buying Power. Use it when the broker reports it (UAT prints N/A; a rejection
         # then pauses buys for the session via _order_failed).
         withdrawable = bal.get("available_withdrawal")
-        if withdrawable is not None and order_session() == "NIGHT":
-            buying_power = min(buying_power, float(withdrawable))
+        if kind == "option" and bal.get("option_buying_power") is not None:
+            buying_power = min(buying_power, float(bal["option_buying_power"]))
+        if order_session() == "NIGHT":
+            if withdrawable is not None:
+                buying_power = min(buying_power, float(withdrawable))
+            elif (bal.get("unsettled_cash") or 0) > 0:
+                # Available Withdrawal is N/A on UAT: unsettled cash cannot fund overnight BUYs
+                buying_power = max(0.0, buying_power - float(bal["unsettled_cash"]))
         return buying_power
+
+    def _warn_throttled(self, name: str) -> None:
+        """Log the active exception's traceback, at most once per 10 min per method."""
+        import sys
+        import time
+        if isinstance(sys.exc_info()[1], AttributeError):
+            return  # db double without sleeve tables: stay silent
+        last = self.__dict__.setdefault("_warn_ts", {})
+        now = time.monotonic()
+        if name in last and now - last[name] < 600:
+            return
+        last[name] = now
+        log.warning("%s failed; using fail-safe value", name, exc_info=True)
+
+    def _sleeve_reserved_cash(self) -> float:
+        """Cash held in the non-swing sleeves' books (free cash beyond put collateral and open
+        sleeve BUYs). Swing may not spend it. 0.0 when sleeves are off or on any error."""
+        if not getattr(self.s, "sleeves_enabled", False):
+            return 0.0
+        try:
+            from .util import parse_occ
+            states = getattr(self.db, "sleeve_states", None)
+            if states is None:
+                return 0.0
+            total = 0.0
+            for sid, st in states().items():
+                if sid == "swing":
+                    continue
+                cash = float((st or {}).get("cash") or 0.0)
+                collateral = 0.0
+                for h in self.db.sleeve_holdings(sid):
+                    q = float(h.get("qty") or 0)
+                    if h.get("kind") == "option" and q < 0:
+                        occ = parse_occ(h.get("symbol"))
+                        if occ:
+                            collateral += abs(q) * occ["strike"] * 100
+                open_buys = 0.0
+                for o in self.db.sleeve_orders(sid, 50, ("submitting", "working", "partial")):
+                    if str(o.get("side", "")).upper() != "BUY":
+                        continue
+                    mult = 100 if o.get("kind") == "option" else 1
+                    open_buys += ((float(o.get("qty") or 0) - float(o.get("filled_qty") or 0))
+                                  * float(o.get("limit_price") or 0) * mult)
+                total += max(0.0, cash - collateral - open_buys)
+            return round(total, 2)
+        except Exception:  # noqa: BLE001 - a reserve is advisory; never break an order on it
+            self._warn_throttled("_sleeve_reserved_cash")
+            return 0.0
+
+    async def _swing_buying_power(self, kind: str = "stock") -> float | None:
+        """Broker buying power minus cash held in other sleeves' books (may be negative)."""
+        raw = await self._fresh_buying_power(kind)
+        return None if raw is None else raw - self._sleeve_reserved_cash()
+
+    def _swing_paused(self) -> str | None:
+        """The pause reason when sleeves are on and the swing sleeve is paused, else None."""
+        try:
+            if not getattr(self.s, "sleeves_enabled", False):
+                return None
+            st = self.db.sleeve_state("swing")
+            if st and st.get("paused"):
+                return st.get("pause_reason") or "paused"
+        except Exception:  # noqa: BLE001
+            self._warn_throttled("_swing_paused")
+            return None
+        return None
+
+    def option_open_blocked(self) -> bool:
+        """True when the broker refused the option strategy level earlier today (ET)."""
+        blk = getattr(self, "_option_block", None)
+        return bool(blk) and blk[0] == now_et().date().isoformat()
+
+    def opening_block_reason(self, is_option: bool) -> str | None:
+        """Why a NEW opening order cannot go out right now, else None. Exits are never blocked."""
+        paused = self._swing_paused()
+        if paused:
+            return f"the swing sleeve is paused ({paused}); no new swing entries"
+        if self.order_send_blocked():
+            cause = ("for insufficient buying power"
+                     if getattr(self, "_session_block_why", "") == "funds"
+                     else "for its trading session")
+            return (f"the broker rejected the last order {cause}; new orders "
+                    "are paused until the session changes")
+        if is_option and self.option_open_blocked():
+            return ("option opening orders are paused for today: the broker refused the "
+                    f"option strategy level ({str(self._option_block[1])[:120]})")
+        return None
 
     async def _auto_execute_run(self, run_id: int) -> None:
         """TRADING_MODE=auto: place the run's pending proposals (slow cycle and fast loop).
@@ -116,14 +211,9 @@ class ExecutionMixin(_Host):
                 raise ValueError("auto execution on a live account is disabled")
             what = f"#{pid} {p['side']} {p['quantity']} {p['symbol']} @ {p['limit_price']}"
 
-            if opening and self.order_send_blocked():
-                cause = ("for insufficient buying power"
-                         if getattr(self, "_session_block_why", "") == "funds"
-                         else "for its trading session")
-                reason = (f"the broker rejected the last order {cause}; new orders "
-                          "are paused until the session changes")
-                self.db.update_proposal(pid, status="rejected", reason=reason, decided_by=actor)
-                self.db.log("warn", f"Order {what} not sent: {reason}")
+            if opening and (why := self.opening_block_reason(_is_option_symbol(p["symbol"]))):
+                self.db.update_proposal(pid, status="rejected", reason=why, decided_by=actor)
+                self.db.log("warn", f"Order {what} not sent: {why}")
                 return self.db.get_proposal(pid)
 
             # Check if this is an option order
@@ -238,6 +328,30 @@ class ExecutionMixin(_Host):
             opt_type = ("MARKET" if closing and p.get("order_type") != "limit"
                         and exit_should_be_market(self.s, order_session()) else "LIMIT")
             # For options, limit_price is the premium per contract
+            if not closing and str(p["side"]).upper() == "BUY":
+                try:
+                    obp = await self._swing_buying_power("option")
+                except ValueError as exc:
+                    reason = f"{exc}; BUY not sent"
+                    self.db.update_proposal(pid, status="rejected", decided_by=actor, reason=reason)
+                    self.db.log("warn", f"Order {what} blocked before preview: {reason}")
+                    return
+                cost = float(p["quantity"]) * (float(p["limit_price"]) * 100 + OPTION_FEE)
+                if obp is not None and cost > max(0.0, obp) + 0.005:
+                    fit = int(max(0.0, obp) // (float(p["limit_price"]) * 100 + OPTION_FEE))
+                    if fit < 1:
+                        reason = (f"option buying power ${obp:,.2f} is below the premium "
+                                  f"${cost:,.2f}; BUY not sent")
+                        self.db.update_proposal(pid, status="rejected", decided_by=actor,
+                                                reason=reason)
+                        self.db.log("warn", f"Order {what} blocked before preview: {reason}")
+                        return
+                    old = p["quantity"]
+                    p["quantity"] = fit
+                    self.db.update_proposal(pid, quantity=fit)
+                    what = f"#{pid} {p['side']} {fit} {sym} @ {p['limit_price']}"
+                    self.db.log("info", f"{sym}: quantity {old:g} -> {fit} to fit option buying "
+                                        f"power ${obp:,.2f}")
             # Preview the option order
             try:
                 preview = await self.broker.preview_option_order(
@@ -373,7 +487,7 @@ class ExecutionMixin(_Host):
         # consecutive broker-failure guard. Recheck immediately before sending below as well.
         if p["side"] == "BUY" and not is_option:
             try:
-                buying_power = await self._fresh_buying_power()
+                buying_power = await self._swing_buying_power()
             except ValueError as exc:
                 reason = f"{exc}; BUY not sent"
                 self.db.update_proposal(pid, status="rejected", decided_by=actor, reason=reason)
@@ -381,11 +495,24 @@ class ExecutionMixin(_Host):
                 return
             order_value = float(p["quantity"]) * float(p["limit_price"])
             if buying_power is not None and order_value > max(0.0, buying_power) + 0.005:
-                reason = (f"current buying power ${buying_power:,.2f} is below the estimated "
-                          f"order value ${order_value:,.2f}; BUY not sent")
-                self.db.update_proposal(pid, status="rejected", decided_by=actor, reason=reason)
-                self.db.log("warn", f"Order {what} blocked before preview: {reason}")
-                return
+                limit = float(p["limit_price"])
+                fit = 0 if is_frac or limit <= 0 else int(max(0.0, buying_power) // limit)
+                if fit >= 1:
+                    old = p["quantity"]
+                    self.db.log("info", f"{sym}: quantity {old:g} -> {fit} to fit swing buying "
+                                        f"power ${buying_power:,.2f}")
+                    p["quantity"] = float(fit)
+                    self.db.update_proposal(pid, quantity=fit)
+                    what = f"#{pid} {p['side']} {fit} {sym} @ {p['limit_price']}"
+                else:
+                    reserve = self._sleeve_reserved_cash()
+                    reason = (f"swing buying power ${buying_power:,.2f} is below the estimated "
+                              f"order value ${order_value:,.2f}"
+                              + (f" (reserved for other sleeves ${reserve:,.2f})"
+                                 if reserve > 0.005 else "") + "; BUY not sent")
+                    self.db.update_proposal(pid, status="rejected", decided_by=actor, reason=reason)
+                    self.db.log("warn", f"Order {what} blocked before preview: {reason}")
+                    return
 
         try:
             preview = await self.broker.preview_order(sym, p["side"], p["quantity"],
@@ -405,7 +532,7 @@ class ExecutionMixin(_Host):
         # or manual trade may have consumed buying power during the preview call.
         if p["side"] == "BUY" and not is_option:
             try:
-                buying_power = await self._fresh_buying_power()
+                buying_power = await self._swing_buying_power()
             except ValueError as exc:
                 reason = f"{exc}; BUY not sent"
                 self.db.update_proposal(pid, status="rejected", decided_by=actor, reason=reason)
@@ -625,6 +752,13 @@ class ExecutionMixin(_Host):
             self.db.log("warn", f"{what}: broker reports insufficient buying power ({e}); new "
                                 "orders paused until the session changes (not counted as a "
                                 "failure)", alert=first)
+            return
+        if kind == "option_level":
+            first = not self.option_open_blocked()
+            self._option_block = (now_et().date().isoformat(), str(e)[:200])
+            self.db.log("warn", f"{what}: broker refused the option strategy level ({e}); option "
+                                "opening orders paused for today (not counted as a failure)",
+                        alert=first)
             return
         if kind == "session":
             self._session_block = (now_et().date().isoformat(), session_phase())

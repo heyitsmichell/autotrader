@@ -47,7 +47,7 @@ export default function Strategies({ api, onConfirm, onAction }: {
   const acct = data.account;
   const others = sleeves.filter(s => s.id !== "swing");
   const sumEq = others.reduce((a, s) => a + (s.equity || 0), 0);
-  const target = others.reduce((a, s) => a + (s.start_capital || 0), 0);
+  const target = others.reduce((a, s) => a + (s.target || 0), 0);
   const words = ["Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight"];
   const countWord = words[sleeves.length] ?? String(sleeves.length);
   const dayCls = !acct || !acct.day_pnl ? "" : acct.day_pnl > 0 ? css["gain"] : css["loss"];
@@ -59,13 +59,14 @@ export default function Strategies({ api, onConfirm, onAction }: {
       {acct && <div className={css["strip"]}>
         <div><span>Account value</span><b>{money(acct.net_liq)}</b></div>
         <div><span>Day P&amp;L</span><b className={dayCls}>{money(acct.day_pnl, { sign: true })}</b></div>
-        <div><span title="Swing is the account remainder, so it is excluded.">In other strategies</span><b>{money(sumEq)}{target ? <span> of {money(target)}</span> : null}</b></div>
+        <div><span title="Swing is the account remainder, so it is excluded. Target = account value / number of strategies; each strategy moves toward it at its next natural event.">In other strategies</span><b>{money(sumEq)}{target > 0 ? <span> · target {money(target)}</span> : null}</b></div>
+        {acct.target_per_sleeve ? <div><span title="Account value divided equally, recomputed live">Target per strategy</span><b>{money(acct.target_per_sleeve)}</b></div> : null}
       </div>}
       <AllocationBar sleeves={sleeves}/>
     </Section>
     <Section title="Comparison"><CompareTable sleeves={sleeves}/></Section>
     <ShadowSection api={api} sleeves={sleeves} onConfirm={onConfirm} onAction={onAction}/>
-    <Section title="Return since start" meta="Percent, each line indexed to 0% at the start of the range">
+    <Section title="Return since start" meta="Percent, each line indexed to 0% at the start of the range; money moved in or out is not counted as return">
       <SleeveEquityChart points={series} sleeves={sleeves} benchmark={data.benchmark || "SPY"} events={events}/>
     </Section>
     <Section title="Strategy detail">

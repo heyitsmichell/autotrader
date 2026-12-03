@@ -108,6 +108,8 @@ class FastLoop:
         if not result.startswith("REJECTED"):
             return True
         now = time.time() if now is None else now
+        if result.startswith(("REJECTED (buying power)", "REJECTED (paused)")):
+            sym = "*"   # one line per 30 min for all symbols
         key = (sym, re.sub(r"[\d.$%+-]+", "#", result))
         last = self._reject_logged.get(key)
         if last is not None and now - last < self._REJECT_LOG_EVERY_S:
@@ -209,7 +211,9 @@ class FastLoop:
         cooling = {sym for sym, until in self._cooldown_until.items() if until > now}
         sell_cooling = {sym for sym, until in self._sell_cooldown_until.items() if until > now}
 
-        armed = [] if killed else select_armed(rows, held, pending_buys, cooling, self.s)
+        blocked = getattr(self.engine, "opening_block_reason", lambda _o: None)(False)
+        entries_off = killed or (isinstance(blocked, str) and bool(blocked))
+        armed = [] if entries_off else select_armed(rows, held, pending_buys, cooling, self.s)
         exit_watch = (
             [sym for sym in held if sym in by_symbol and sym not in pending_sells and sym not in sell_cooling]
             if getattr(self.s, "ml_enabled", False) and getattr(self.s, "exit_ml_drop_enabled", True)

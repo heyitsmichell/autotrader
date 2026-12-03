@@ -77,7 +77,10 @@ async def get_account_balance(account_id: str) -> str:
         "",
         "  --- USD ---",
         f"  Cash Balance:        {state['cash']:.2f}",
+        f"  Settled Cash:        {state['cash']:.2f}",
+        "  Unsettled Cash:      0.00",
         f"  Buying Power:        {state['cash']:.2f}",
+        f"  Available Withdrawal:{state['cash']:.2f}",
     ])
 
 

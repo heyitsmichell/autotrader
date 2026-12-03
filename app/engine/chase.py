@@ -92,6 +92,8 @@ class EntryChaser:
         eng, sym = self.eng, prop["symbol"]
         if eng.kill_switch or order_session() != "CORE":
             return None
+        if getattr(eng, "_swing_paused", lambda: None)():
+            return None
         try:
             q = await eng.broker.quote(sym)
         except BrokerError:
@@ -253,7 +255,7 @@ class EntryChaser:
         qty, old = prop["quantity"], prop["client_order_id"]
         if getattr(eng.s, "broker_mode", "") == "webull":
             try:
-                buying_power = await eng._fresh_buying_power()
+                buying_power = await eng._swing_buying_power()
             except ValueError as exc:
                 reason = f"entry chase stopped: {exc}; BUY not re-sent"
                 eng.db.update_proposal(pid, status="rejected", reason=reason)
@@ -261,6 +263,16 @@ class EntryChaser:
                 eng.db.log("warn", f"{sym}: {reason}", alert=True)
                 return True
             order_value = float(qty) * float(px)
+            fit = (int(max(0.0, buying_power) // float(px))
+                   if buying_power is not None and order_value > max(0.0, buying_power) + 0.005
+                   and float(px) > 0 else 0)
+            if fit >= 1:
+                eng.db.log("info", f"{sym}: entry chase shrunk to {fit} shares to fit swing "
+                                   f"buying power ${buying_power:,.2f}")
+                prop["quantity"] = float(fit)
+                prop["_shrunk"] = True
+                qty = fit
+                order_value = float(qty) * float(px)
             if buying_power is not None and order_value > max(0.0, buying_power) + 0.005:
                 reason = (f"entry chase stopped: current buying power ${buying_power:,.2f} is below "
                           f"estimated order value ${order_value:,.2f}; BUY not re-sent")

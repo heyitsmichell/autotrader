@@ -291,7 +291,11 @@ class ProposalsMixin(_Host):
                 {"symbol": str(args.get("symbol", "")).upper(), "side": args.get("side"),
                  "position_intent": args.get("position_intent")}):
             return f"REJECTED (kill switch): {self.kill_reason or 'kill switch is on'}"
-
+        _sym = str(args.get("symbol", "")).upper()
+        _pp = {"symbol": _sym, "side": args.get("side"),
+               "position_intent": args.get("position_intent")}
+        if self._is_opening(_pp) and (why := self.opening_block_reason(_is_option_symbol(_sym))):
+            return f"REJECTED (paused): {why}"
 
         # Validate arguments at the tool boundary before creating a proposal row
         try:
@@ -486,14 +490,25 @@ class ProposalsMixin(_Host):
             except BrokerError as e:
                 return f"REJECTED (positions): could not read positions: {e}"
             try:
-                buying_power = await self._fresh_buying_power()
+                raw_bp = await self._fresh_buying_power()
             except ValueError as e:
                 return f"REJECTED (buying power): {e}"
+            reserved = self._sleeve_reserved_cash() if raw_bp is not None else 0.0
+            buying_power = None if raw_bp is None else raw_bp - reserved
             max_allowed = self._max_allowed_qty(p, last_price, held, buying_power)
+
+            def _bp_short(min_qty_: float) -> str | None:
+                """The honest rejection when buying power, not the caps, blocks the order."""
+                if buying_power is None or self._max_allowed_qty(p, last_price, held, None) < min_qty_:
+                    return None
+                return (f"REJECTED (buying power): swing buying power ${max(0.0, buying_power):,.2f} "
+                        f"does not cover the order at ${p['limit_price']:,.2f}"
+                        + (f" (broker ${raw_bp:,.2f}, held in other sleeves ${reserved:,.2f})"
+                           if reserved > 0.005 else ""))
+
             if max_allowed == 0:
-                if buying_power is not None and buying_power <= 0:
-                    return (f"REJECTED (buying power): broker reports ${buying_power:,.2f} "
-                            "available; no BUY capacity")
+                if (msg := _bp_short(1)):
+                    return msg
                 return ("REJECTED (quantity): no capacity for this trade under current limits. "
                         f"max_order_qty={self.s.max_order_qty}, max_order_usd={self.s.max_order_usd}, "
                         f"max_position_usd={self.s.max_position_usd}, "
@@ -542,6 +557,8 @@ class ProposalsMixin(_Host):
             # For fractional: minimum is 10^-decimals; for whole shares: minimum is 1
             min_qty = 10 ** (-self.s.fractional_decimals) if self.s.fractional_enabled else 1
             if target < min_qty:
+                if (msg := _bp_short(min_qty)):
+                    return msg
                 return ("REJECTED (quantity): no capacity for this trade under current limits. "
                         f"max_order_qty={self.s.max_order_qty}, max_order_usd={self.s.max_order_usd}, "
                         f"max_position_usd={self.s.max_position_usd}, "

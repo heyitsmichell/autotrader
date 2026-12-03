@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel
 
 from ..sleeves import analytics, registry
 from .deps import engine
 from .models import ToggleIn
 
 router = APIRouter()
+
+
+class RebaseIn(BaseModel):
+    cut_day: str
+    apply: bool = False
+    confirm: str | None = None
+    resume_swing: bool = False
 
 
 def _manager(request: Request):
@@ -43,6 +51,17 @@ def sleeve_events(request: Request, days: int = 365, sleeve: str | None = None):
         _check(sleeve)
     rows = _manager(request).db.sleeve_events(max(1, min(int(days), 3650)), sleeve or None)
     return {"events": rows}
+
+
+@router.post("/api/sleeves/rebase")
+async def sleeves_rebase(request: Request, body: RebaseIn):
+    """One-time re-base after an external cash change. Dry run unless apply=true and confirm="REBASE"."""
+    if body.apply and body.confirm != "REBASE":
+        raise HTTPException(400, 'apply requires "confirm": "REBASE"')
+    try:
+        return await _manager(request).rebase_after_withdrawal(body.cut_day, body.apply, body.resume_swing)
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from e
 
 
 @router.get("/api/sleeves/{sleeve_id}/band")

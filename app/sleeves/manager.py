@@ -29,12 +29,14 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
         self.db = eng.db
         self.broker = eng.broker
         self.running = False
+        self.capital_hold: str | None = None      # set while the sleeves are over-allocated (read by trading steps)
         self._last_tick = 0.0
         self.last_error: str | None = None
         self.last_values: dict[str, dict] = {}
         self._retry_after: dict[str, float] = {}
         self._dd_hits: dict[str, int] = {}
         self._last_eq: dict[str, float] = {}
+        self._over_ticks = 0
         try:            # the swing daily-loss limit subtracts the other sleeves' day P&L (risk.py)
             self.broker.__dict__["sleeve_day_pnl"] = self.others_day_pnl
             self.broker.sleeve_day_pnl_provider = self.others_day_pnl
@@ -85,14 +87,41 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
             if self.db.get_kv("sleeves_capital_warned") != day:
                 self.db.set_kv("sleeves_capital_warned", day)
                 self.db.log("error", short, alert=True)
+            if (self._trading_window() and "putwrite" in self.enabled_ids()
+                    and not self.db.sleeve_orders("putwrite", 20, OPEN_STATUSES)):
+                try:        # exits (expiry settlement, ITM buy-back) must still run; only opening is skipped
+                    await self._putwrite_step(values, snap, exits_only=True)
+                except BrokerError as e:
+                    self.db.log("warn", f"Sleeve putwrite: broker error ({e}); will retry next minute")
             return
+        sw = (values.get("swing") or {}).get("equity")
+        nl = snap.get("net_liq")
+        raw_over = sw is not None and sw < -1000
+        self._over_ticks = self._over_ticks + 1 if raw_over else 0
+        over = raw_over and self._over_ticks >= 2       # two consecutive ticks before holding
+        if over:
+            self.capital_hold = (
+                f"Sleeves over-allocated by ${-sw:,.0f}: the other sleeves' books exceed net liquidation "
+                f"(${nl:,.0f}), likely an external cash change at the broker. Sleeve buys and new puts are on "
+                "hold; run POST /api/sleeves/rebase with the change day.")
+            day = now_et().date().isoformat()
+            if self.db.get_kv("sleeves_overalloc_warned") != day:
+                self.db.set_kv("sleeves_overalloc_warned", day)
+                self.db.log("error", self.capital_hold, alert=True)
+        else:
+            self.capital_hold = None
         try:
             await self._price("SPY", snap)    # SPY is rarely held, so the snapshot lacks it
         except Exception as exc:  # noqa: BLE001 - the benchmark line is optional, never block the tick
             log.debug("SPY benchmark price failed: %s", exc)
             pass
-        self._record(values, snap)
-        await self._drawdown_checks(values)
+        if over:    # no swing row, no swing drawdown pause from a broken remainder
+            held = {k: v for k, v in values.items() if k != "swing"}
+            self._record(held, snap)
+            await self._drawdown_checks(held)
+        else:
+            self._record(values, snap)
+            await self._drawdown_checks(values)
         self._drift_checks()
         if not self._trading_window():
             return
@@ -108,9 +137,9 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
                 self.db.log("warn", f"Sleeve {sid}: broker error ({e}); will retry next minute")
 
     # ------------------------------------------------------------------ events (never raise)
-    def _event(self, sleeve: str | None, kind: str, text: str) -> None:
+    def _event(self, sleeve: str | None, kind: str, text: str, ts: str | None = None) -> None:
         try:
-            self.db.add_sleeve_event(sleeve, kind, text)
+            self.db.add_sleeve_event(sleeve, kind, text, ts=ts)
         except Exception:  # noqa: BLE001 - an event is a nicety, never a reason to fail
             log.warning("could not record sleeve event %s", kind, exc_info=True)
 
@@ -201,25 +230,15 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
     # ------------------------------------------------------------------ state
     def _ensure_states(self) -> None:
         today = now_et().date().isoformat()
-        baseline_day = self.s.performance_baseline_date or today
         cap = float(self.s.sleeve_start_capital)
         states = self.db.sleeve_states()
         for sid in registry.NON_SWING:
             if sid not in states:
-                self.db.upsert_sleeve_state(sid, cash=cap, start_capital=cap, start_date=baseline_day,
+                self.db.upsert_sleeve_state(sid, cash=cap, start_capital=cap, start_date=today,
                                             peak_equity=cap, paused=False)
                 self.db.log("info", f"Sleeve {registry.get(sid).name} started with ${cap:,.0f} virtual cash")
-            elif abs(float(states[sid].get("start_capital") or 0.0) - cap) > 0.005:
-                # A changed account allocation can be rebased automatically only when it has
-                # no positions or working orders. Never rescale live holdings behind the user.
-                if (not self.db.sleeve_holdings(sid)
-                        and not self.db.sleeve_orders(sid, 1, OPEN_STATUSES)):
-                    self.db.upsert_sleeve_state(sid, cash=cap, start_capital=cap,
-                                                start_date=baseline_day, peak_equity=cap)
-                    self.db.log("info", f"Sleeve {registry.get(sid).name} rebased to ${cap:,.0f} "
-                                         f"starting capital from {baseline_day}")
         if "swing" not in states:
-            self.db.upsert_sleeve_state("swing", start_date=baseline_day, paused=False)
+            self.db.upsert_sleeve_state("swing", start_date=today, paused=False)
 
     def _cash(self, sid: str) -> float:
         return float((self.db.sleeve_state(sid) or {}).get("cash") or 0.0)
@@ -244,6 +263,103 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
                     self.eng.start_scheduler()
             except Exception:  # noqa: BLE001
                 log.warning("could not change the swing scheduler", exc_info=True)
+
+    async def rebase_after_withdrawal(self, cut_day: str, apply: bool = False,
+                                      resume_swing: bool = False) -> dict:
+        """One-time re-base after an external cash change: keep every holding, set each sleeve's cash
+        to its put collateral (0 otherwise), give the rest to swing, and restart the history on cut_day."""
+        if not self.s.sleeves_enabled:
+            raise ValueError("Multi-strategy mode is off (SLEEVES_ENABLED=false)")
+        try:
+            cut = date.fromisoformat(cut_day)
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"cut_day must be an ISO date (YYYY-MM-DD), got {cut_day!r}") from e
+        today = now_et().date()
+        if cut > today:
+            raise ValueError("cut_day cannot be in the future")
+        if self.running:
+            raise ValueError("A sleeve tick is running; try again in a minute")
+        for sid in ("swing", *registry.NON_SWING):
+            if self.db.sleeve_orders(sid, 1, OPEN_STATUSES):
+                raise ValueError(f"Sleeve {sid} has working orders; wait until they are filled or cancelled")
+        if (self.db.get_kv("sleeves_era") or {}).get("start") == cut_day:
+            raise ValueError(f"already re-based for {cut_day}")
+        self.running = True
+        try:
+            snap = await self._snapshot()
+            nl = snap.get("net_liq")
+            if nl is None:
+                raise ValueError("net liquidation is not available from the broker")
+            values = self._value(snap)
+            plan: dict[str, dict] = {}
+            for sid, st in self.db.sleeve_states().items():
+                if sid == "swing":
+                    continue
+                collateral = sum(abs(float(h["qty"])) * (parse_occ(h["symbol"]) or {}).get("strike", 0.0) * 100
+                                 for h in self.db.sleeve_holdings(sid) if h["kind"] == "option" and float(h["qty"]) < 0)
+                new_cash = round(collateral, 2)
+                cash = float(st.get("cash") or 0.0)
+                inv = float((values.get(sid) or {}).get("invested") or 0.0)
+                plan[sid] = {"cash_before": round(cash, 2), "cash_after": new_cash,
+                             "delta": round(new_cash - cash, 2), "equity_after": round(new_cash + inv, 2)}
+            swing_after = round(nl - sum(p["equity_after"] for p in plan.values()), 2)
+            if swing_after < 0:
+                raise ValueError(f"holdings exceed net liquidation (swing would be ${swing_after:,.2f})")
+            est = self._withdrawal_estimate(cut_day)
+            result = {"cut_day": cut_day, "net_liq": nl, "sleeves": plan, "swing_after": swing_after,
+                      "withdrawal_estimate": est, "applied": bool(apply)}
+            if not apply:
+                return result
+            now_day = today.isoformat()
+            with self.db.transaction():
+                for sid, p in plan.items():
+                    self.db.upsert_sleeve_state(sid, cash=p["cash_after"])
+                self.db.set_kv("sleeves_era", {"start": cut_day, "applied_at": now_utc().isoformat(timespec="seconds"),
+                                               "net_liq": nl, "withdrawal_estimate": est})
+                flows = list(self.db.get_kv("sleeve_flows") or [])
+                flows += [{"day": now_day, "key": sid, "amount": p["delta"]} for sid, p in plan.items() if p["delta"]]
+                flows.append({"day": now_day, "key": "swing", "amount": round(-sum(p["delta"] for p in plan.values()), 2)})
+                self.db.set_kv("sleeve_flows", flows)
+                first = (self.db.sleeve_equity_series(3650) or [{}])[0]
+                after = {sid: p["equity_after"] for sid, p in plan.items()}
+                after["swing"] = swing_after
+                for sid, eq in after.items():
+                    f = first.get(sid)
+                    start = float(f) if f is not None else eq
+                    self.db.upsert_sleeve_state(sid, start_capital=start, start_date=cut_day,
+                                                peak_equity=max(start, eq))
+            values2 = self._value(snap)     # no second broker call: re-reads the DB cash just written
+            self.last_values = values2
+            self._dd_hits.clear()
+            self._last_eq.clear()
+            self.capital_hold = None
+            self._over_ticks = 0
+            self._record(values2, snap)
+            if resume_swing and (self.db.sleeve_state("swing") or {}).get("paused"):
+                await self.set_paused("swing", False, "resumed after the withdrawal re-base")
+            amt = f"~${abs(est):,.0f}" if est is not None else "amount unknown"
+            kind = "deposit" if (est or 0) > 0 else "withdrawal"
+            text = (f"External {kind} {amt} on {cut_day} (account change at the broker): sleeves re-based; "
+                    "history restarts here")
+            self._event(None, "withdrawal", text, ts=f"{cut_day}T21:00:00+00:00")
+            self.db.log("warn", f"Sleeves re-based after the external cash change on {cut_day}: " + ", ".join(
+                f"{sid} cash ${p['cash_before']:,.0f} -> ${p['cash_after']:,.0f}" for sid, p in plan.items())
+                + f"; swing ${swing_after:,.0f}", alert=True)
+            return result
+        finally:
+            self.running = False
+
+    def _withdrawal_estimate(self, cut_day: str) -> float | None:
+        """Net liq change across the cut day minus the broker's own day P&L (negative = money left)."""
+        try:
+            rows = [r for r in self.db.benchmark_daily() if r.get("net_liq") is not None]
+            on = next((r for r in rows if r["day"] == cut_day), None)
+            prev = [r for r in rows if r["day"] < cut_day]
+            if on is None or not prev:
+                return None
+            return round(float(on["net_liq"]) - float(prev[-1]["net_liq"]) - float(on.get("day_pnl") or 0.0), 2)
+        except Exception:  # noqa: BLE001
+            return None
 
     async def rebalance_now(self, sid: str) -> str:
         if sid == "swing":
@@ -277,10 +393,18 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
                 if x["id"] == "swing":
                     x.update(equity=total, start_capital=None, peak_equity=None, drawdown_pct=None,
                              total_return_pct=None, invested_pct=None)
+        if self.capital_hold:
+            for x in sleeves:
+                if x["id"] == "swing":
+                    x.update(status="on hold", status_reason=self.capital_hold, equity=None, cash=None,
+                             drawdown_pct=None, total_return_pct=None, invested_pct=None, target_note=None)
+        tgt = self.target_equity_from(total)
+        for x in sleeves:
+            self._add_target(x, tgt)
         return {
             "enabled": bool(self.s.sleeves_enabled), "as_of": now_utc().isoformat(timespec="seconds"),
             "benchmark": "SPY", "last_error": short or self.last_error,
-            "account": {"net_liq": total, "target_per_sleeve": self.s.sleeve_start_capital,
+            "account": {"net_liq": total, "target_per_sleeve": tgt,
                         "sleeves_equity": round(sum(x["equity"] or 0 for x in sleeves), 2),
                         "day_pnl": (round(sum(x["day_pnl"] for x in sleeves if x["day_pnl"] is not None), 2)
                                     if any(x["day_pnl"] is not None for x in sleeves) else None)},
@@ -349,21 +473,14 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
         day's SPY close. Every line is then indexed from the same starting point.
         """
         series = self.db.sleeve_equity_series(days)
-        start = self.s.performance_baseline_date or self.common_start_date()
+        start = self.common_start_date()
         if not start:
             return {"series": series, "start_date": None}
         series = [r for r in series if r["day"] >= start]
-        base = self._baseline_row(start)
-        if self.s.performance_baseline_date and self.s.performance_baseline_net_liq > 0:
-            if base is None:
-                base = {"day": (date.fromisoformat(start) - timedelta(days=1)).isoformat(),
-                        "baseline": True}
-            cap = float(self.s.sleeve_start_capital)
-            enabled = set(self.enabled_ids()) if self.s.sleeves_enabled else set()
-            for sid in registry.NON_SWING:
-                base[sid] = cap if sid in enabled else None
-            base["swing"] = round(float(self.s.performance_baseline_net_liq) - cap * len(enabled), 2)
-            base["total"] = float(self.s.performance_baseline_net_liq)
+        if (self.db.get_kv("sleeves_era") or {}).get("start") == start:
+            base = None                      # after a re-base the first row is the baseline
+        else:
+            base = self._baseline_row(start)
         return {"series": ([base] if base else []) + series, "start_date": start}
 
     def common_start_date(self) -> str | None:

@@ -140,11 +140,20 @@ class SleevesRepo(BaseRepo):
         """One row per day: {"day", <sleeve>: equity, ...} including 'total' and 'spy'."""
         from ..market import now_et
         since = (now_et().date() - timedelta(days=int(days))).isoformat()
+        era = (self.get_kv("sleeves_era") or {}).get("start")     # re-base: older rows are hidden, not deleted
+        if era and era > since:
+            since = era
         out: dict[str, dict] = {}
         for r in self._rows("SELECT day, sleeve, equity FROM sleeve_equity WHERE ns=? AND day >= ? ORDER BY day",
                             self._sleeve_ns, since):
             out.setdefault(r["day"], {"day": r["day"]})[r["sleeve"]] = r["equity"]
-        return list(out.values())
+        rows = list(out.values())
+        # money moved between sleeves (or out of the account) is restated into earlier rows
+        for f in self.get_kv("sleeve_flows") or []:
+            for row in rows:
+                if row["day"] < f["day"] and row.get(f["key"]) is not None:
+                    row[f["key"]] = round(row[f["key"]] + f["amount"], 2)
+        return rows
 
     # -- events (migration 0010) --------------------------------------------------------
     def add_sleeve_event(self, sleeve: str | None, kind: str, text: str, ts: str | None = None) -> int:
