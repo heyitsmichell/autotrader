@@ -156,6 +156,8 @@ class ExecutionMixin(_Host):
 
     def opening_block_reason(self, is_option: bool) -> str | None:
         """Why a NEW opening order cannot go out right now, else None. Exits are never blocked."""
+        if not getattr(self.s, "swing_enabled", True):
+            return "the swing engine is off (SWING_ENABLED=false); no new swing entries"
         paused = self._swing_paused()
         if paused:
             return f"the swing sleeve is paused ({paused}); no new swing entries"

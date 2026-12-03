@@ -19,11 +19,13 @@ class ValuationMixin:
             opts = {}
         net_liq = None
         cash = None
+        stale = False
         if self.eng.portfolio is not None:
             try:
                 bal = (await self.eng.portfolio.snapshot()).get("balance") or {}
                 net_liq = _f(bal.get("net_liq"))
                 cash = _f(bal.get("cash"))
+                stale = bool(bal.get("stale"))
             except Exception as exc:  # noqa: BLE001
                 log.warning("portfolio snapshot net_liq failed: %s", exc)
                 net_liq = None
@@ -31,19 +33,86 @@ class ValuationMixin:
         mv_px = {r["symbol"]: float(r["market_value"]) / float(r["qty"]) for r in rows
                  if r.get("market_value") is not None and r.get("qty")}
         return {"last": last, "raw_qty": raw_qty, "options": opts, "net_liq": net_liq, "cash": cash,
-                "mv_px": mv_px}
+                "mv_px": mv_px, "stale": stale}
+
+    YAHOO_TTL = 300.0        # seconds a Yahoo price is reused
+    YAHOO_NEG_TTL = 60.0     # seconds a failed lookup is not retried
+    BROKER_PX_BACKOFF = 600.0  # seconds the broker price call is skipped after it gave nothing (fallback on)
+
+    def _fallback_on(self) -> bool:
+        return bool(getattr(self.s, "sleeve_price_fallback_yahoo", False))
 
     async def _price(self, sym: str, snap: dict) -> float | None:
         p = snap["last"].get(sym)
         if p:
             return float(p)
-        try:
-            p = await self.broker.last_price(sym)
-        except BrokerError:
-            p = None
+        fb = self._fallback_on()
+        blocked = self.__dict__.setdefault("_broker_px_block", {})
+        if not (fb and blocked.get(sym, 0.0) > time.monotonic()):
+            try:
+                p = await self.broker.last_price(sym)
+            except BrokerError:
+                p = None
+            if not p and fb:
+                # e.g. 403 MARKET_DATA_NOT_SUBSCRIBED: do not ask the broker again for a while
+                blocked[sym] = time.monotonic() + self.BROKER_PX_BACKOFF
+        if not p and fb:
+            p = await self._yahoo_price(sym)
         if p:
             snap["last"][sym] = float(p)
         return _f(p)
+
+    async def _prefetch_prices(self, syms, snap: dict, force: bool = False) -> None:
+        """With the Yahoo fallback on, price all symbols the snapshot lacks in ONE download."""
+        if not self._fallback_on():
+            return
+        need = [x for x in dict.fromkeys(syms) if not snap["last"].get(x)]
+        if need:
+            await self._yahoo_prices(need, force=force)
+
+    async def _yahoo_prices(self, syms, force: bool = False) -> dict[str, float | None]:
+        """Latest Yahoo price per symbol, cached (hits 300 s, failures 60 s; ``force`` ignores positive
+        hits). All uncached symbols are fetched with one ``data.last_prices(list)`` call, which uses
+        today's in-progress bar and skips a symbol with no bar dated today during the session."""
+        cache = self.__dict__.setdefault("_yahoo_cache", {})
+        now = time.monotonic()
+        syms = list(dict.fromkeys(str(x).upper() for x in syms))
+
+        def fresh(sym) -> bool:
+            e = cache.get(sym)
+            if force and e and e[0]:
+                return False
+            return bool(e) and now - e[1] < (self.YAHOO_TTL if e[0] else self.YAHOO_NEG_TTL)
+
+        todo = [x for x in syms if not fresh(x)]
+        if todo:
+            closes = None
+            try:
+                from . import data
+                closes = await asyncio.to_thread(data.last_prices, todo)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("yahoo price fallback for %s failed: %s", todo, exc)
+            stamp = time.monotonic()
+            for sym in todo:
+                px = None
+                try:
+                    v = (closes or {}).get(sym)
+                    px = float(v) if v else None
+                except Exception:  # noqa: BLE001
+                    px = None
+                cache[sym] = (px, stamp)
+                if px:
+                    seen = self.__dict__.setdefault("_yahoo_warned", {})
+                    day = now_et().date().isoformat()
+                    if seen.get(sym) != day:
+                        seen[sym] = day
+                        self.db.log("info", f"Sleeve price for {sym} taken from Yahoo (${px:,.2f}); "
+                                            "the broker returned none")
+        return {x: (cache.get(x) or (None, 0))[0] for x in syms}
+
+    async def _yahoo_price(self, sym: str) -> float | None:
+        """Yahoo price for one symbol via the shared cache (see ``_yahoo_prices``)."""
+        return (await self._yahoo_prices([sym])).get(sym)
 
     def _value(self, snap: dict) -> dict[str, dict]:
         """{sleeve: {equity, cash, invested}} plus 'total'. Swing = net liq minus the others."""
@@ -97,6 +166,8 @@ class ValuationMixin:
             return                                   # no equity rows on weekends/holidays
         day = now_et().date().isoformat()
         for sid, v in values.items():
+            if sid == "swing" and not self.s.swing_enabled:
+                continue
             if v.get("unmarked"):
                 log.warning("sleeve %s: held option has no mark; skipping today's equity row", sid)
                 continue
@@ -107,7 +178,7 @@ class ValuationMixin:
 
     async def _drawdown_checks(self, values: dict) -> None:
         limit = float(self.s.sleeve_pause_dd_pct)
-        for sid in ("swing", *registry.NON_SWING):
+        for sid in (*(("swing",) if self.s.swing_enabled else ()), *registry.NON_SWING):
             v = values.get(sid)
             st = self.db.sleeve_state(sid)
             if not v or not st:

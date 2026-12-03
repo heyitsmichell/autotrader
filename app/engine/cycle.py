@@ -142,6 +142,9 @@ class CycleMixin(_Host):
 
         The LLM is only used for offline research (research service).
         """
+        if not getattr(self.s, "swing_enabled", True):
+            self.db.log("info", "Run skipped: the swing engine is off")
+            return None
         if self.kill_switch:
             self.db.log("warn", "Run skipped: kill switch is on")
             return None

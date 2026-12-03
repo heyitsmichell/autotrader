@@ -114,6 +114,8 @@ class Alerts:
         """Send now to every configured channel. Returns {channel: "ok" | error text}."""
         env = self.s.broker_label
         title = title or ("Trader" if level == "info" else f"Trader {level.upper()}")
+        if self.s.is_live and not title.startswith("LIVE"):
+            title = "LIVE " + title      # real-money account: visible at a glance in the notification
         body = f"{message}\n\n[{env}]"
         results: dict[str, str] = {}
 

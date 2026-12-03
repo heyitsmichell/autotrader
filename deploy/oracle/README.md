@@ -98,6 +98,63 @@ The `.env` on the PC is no longer the live copy.
 
 ---
 
+## Live instance
+
+A second, light copy of the bot for the real-money Webull account, next to the paper bot on the same
+server: folder `~/trader-live`, service `ai-trader-live`, port 8001, no PyTorch. It runs only the
+Momentum strategy (SWING_ENABLED=false). It never receives this PC's `.env`, data or Webull login.
+
+> **Auto trading.** On a live account strategies place no orders unless `ALLOW_LIVE_AUTO_TRADING=true`
+> (otherwise the bot raises one error alert a day and stays idle). `live.env.example` ships with it (and
+> `SLEEVE_FRACTIONAL`) set to `false`; you set both to `true` after the fractional check passes, and then
+> the first rebalance trades **by itself**, without asking you first.
+>
+> **23/5 trading.** From Sun 2026-12-06 9 p.m. ET the US exchanges move to 23/5 trading. Fractional
+> (dollar-amount) orders stay regular-session only (9:30-16:00 ET), which is when this strategy trades.
+
+1. **Webull:** open a cash account, deposit $1,000, accept the fractional-trading terms if asked, apply
+   for OpenAPI on PROD and create a PROD App Key/Secret (IP allowlist 168.107.87.233 if asked). Never
+   paste keys into chat or git.
+   - Sign the **fractional-share agreement in the Webull mobile app**; the API rejects fractional orders
+     otherwise.
+   - No OpenAPI market-data subscription is needed: without it the broker answers 403
+     MARKET_DATA_NOT_SUBSCRIBED and the bot prices from Yahoo (`SLEEVE_PRICE_FALLBACK_YAHOO=true`).
+   - Fees: $0 commission via the API, SEC fee about 0.00206% on sells, CAT 0.0003% on buys and sells,
+     FINRA TAF currently $0.
+2. **PC:** `cd web; npm run build` (the dashboard is built on the PC), then **commit** your changes first:
+   `-CodeOnly` only packs `git ls-files`, so untracked files are not uploaded.
+3. **Push the code only:**
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File deploy\oracle\push_to_server.ps1 -Server ubuntu@PUBLIC_IP -CodeOnly -RemoteDir trader-live -Service ai-trader-live
+   ```
+   "Not set up yet" is expected the first time. A non-default `-RemoteDir` only accepts `-CodeOnly`.
+4. **On the server:** `ssh ...`, then
+   `cd ~/trader-live && SERVICE_NAME=ai-trader-live WITH_ML=0 bash deploy/oracle/server_setup.sh`
+5. **Settings:** `cd ~/trader-live && cp deploy/oracle/live.env.example .env && chmod 600 .env && nano .env`.
+   Fill in the keys and a NEW `ALERT_NTFY_TOPIC` (not the paper bot's); leave `WEBULL_ACCOUNT_ID` empty for now.
+6. **Webull login:** `cd ~/trader-live && ./auth.sh` and approve the request in the Webull app.
+7. **Fractional check** (service stopped, a trading day around 10:30 ET, regular session open):
+   `.venv/bin/python scripts/live_fractional_check.py --symbol AAPL --amount 10` is a dry run. Then add
+   `--send`, type the two confirmations it asks for (a real $10 buy and the sell back), and copy the
+   "Recommended .env" lines (including `WEBULL_ACCOUNT_ID`) into `.env`. If an order is rejected, stop and
+   send the output for review. The script refuses more than $20. Only when the check passes, set
+   `ALLOW_LIVE_AUTO_TRADING=true` and `SLEEVE_FRACTIONAL=true` in `.env`.
+8. **Start:** `systemctl --user start ai-trader-live && systemctl --user status ai-trader-live && tail -f logs/app.log`.
+   Memory check: `free -h; ps -o pid,rss,cmd -u ubuntu | grep -E "trader|webull"`.
+9. **Dashboard:** `sudo tailscale serve status`, then
+   `sudo tailscale serve --bg --https=8443 http://127.0.0.1:8001` and open
+   https://trader.tailfb89fa.ts.net:8443 (or `ssh -L 8001:127.0.0.1:8001 ...`). The red LIVE banner must show.
+10. **First rebalance:** the first rebalance happens on the first check after 10:00 ET on a trading day once the service
+    starts with trading allowed (`last_rebalance` is empty, so it is due); after that, on the first trading
+    day of each month after 10:00 ET. The bot sends "LIVE Momentum: rebalancing now
+    (...)" and trades automatically. Watch the order table on the Strategies tab and the Webull app.
+11. **Later:** push code updates with the step 3 command; run `./auth.sh` about every 15 days and restart the
+    service; in an emergency turn on the kill switch, then sell in the Webull app (the kill switch does not sell
+    Momentum shares); after a deposit or withdrawal do a rebase dry run, then apply it. A withdrawal shows as a drawdown and can
+    pause the strategy: after withdrawing, run the rebase (`POST /api/sleeves/rebase` dry run, then apply).
+
+---
+
 ## Staying inside the free limits
 
 - Keep all Ampere A1 instances together at **2 OCPUs and 12 GB or less** (this one is 1 / 6).

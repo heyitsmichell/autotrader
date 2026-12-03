@@ -44,6 +44,8 @@ class SchedulerMixin(_Host):
     def start_scheduler(self) -> None:
         if self.kill_switch:
             raise ValueError("Release the kill switch first")
+        if not getattr(self.s, "swing_enabled", True):
+            raise ValueError("The swing engine is off (SWING_ENABLED=false)")
         self.scheduler_stopped_by_user = False
         if not self.scheduler_on:
             self._scheduler = asyncio.create_task(self._scheduler_loop(), name="scheduler")

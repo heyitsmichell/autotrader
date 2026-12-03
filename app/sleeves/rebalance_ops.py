@@ -60,6 +60,7 @@ class RebalanceMixin:
             return
         meta = _meta(self.db.sleeve_state(sid))
         prices = {}
+        await self._prefetch_prices(set(tg) | set(holdings), snap, force=True)
         for sym in set(tg) | set(holdings):
             p = await self._price(sym, snap)
             if p:
@@ -72,7 +73,21 @@ class RebalanceMixin:
         equity = values.get(sid, {}).get("equity") or self._cash(sid)
         tgt = self.target_equity()
         size_eq = min(equity, tgt) if tgt else equity
-        trades = rebalance.diff(holdings, tg, size_eq * 0.995, prices, self.s.sleeve_min_trade_usd)
+        frac = bool(self.s.sleeve_fractional)
+        dec = int(self.s.sleeve_fractional_decimals)
+        whole_only = set(self.db.get_kv(f"sleeve_whole_only:{sid}") or [])
+        if frac:
+            # dust write-off: a dropped symbol with less than one tradable unit left would block
+            # every later pass (nothing sellable); remove it from the sleeve book
+            for sym in sorted(set(holdings) - set(tg)):
+                q0 = holdings[sym]
+                if 0 < q0 and (q0 < 10 ** -dec - 1e-12 or q0 * prices[sym] < 0.01):
+                    self.db.set_sleeve_holding(sid, sym, "stock", 0, None)
+                    del holdings[sym]
+                    self._event(sid, "dust", f"Wrote off {q0:g} {sym} (below the minimum order size)")
+                    self.db.log("info", f"Sleeve {sid}: wrote off dust {q0:g} {sym}")
+        trades = rebalance.diff(holdings, tg, size_eq * 0.995, prices, self.s.sleeve_min_trade_usd,
+                                fractional=frac, decimals=dec, whole_only=whole_only)
         top = ", ".join(f"{k} {v:.0%}" for k, v in sorted(tg.items(), key=lambda kv: -kv[1]))
         used_up = bool(trades) and meta.get("passes", 0) >= MAX_PASSES_PER_MONTH
         if not trades or used_up:
@@ -84,16 +99,24 @@ class RebalanceMixin:
             else:
                 self.db.log("info", f"Sleeve {registry.get(sid).name}: rebalanced to " + top)
                 self._event(sid, "rebalance", f"Rebalanced to {top}"[:200])
-            if tgt and equity - tgt >= 1:
+            if tgt and equity - tgt >= 1 and not self.sole_sleeve():
                 self.release_cash(sid, min(self._cash(sid), equity - tgt), "above target after the rebalance")
             return
         sells = [t for t in trades if t[1] == "SELL"]
         if sells:                               # sells first; buys in a later pass, from the cash raised
             meta["passes"] = meta.get("passes", 0) + 1
             self.db.upsert_sleeve_state(sid, meta=meta)
+            sent = 0
             for sym, side, qty in sells:
-                await self._send_chunks(sid, sym, side, qty, prices[sym], "rebalance")
-            return
+                sent += await self._send_chunks(sid, sym, side, qty, prices[sym], "rebalance")
+            if sent:
+                self._live_rebalance_alert(sid, trades, prices)
+            if sent or not frac:
+                return
+            # fractional: nothing sellable went out (caps too small); do not block the buys forever
+            trades = [t for t in trades if t[1] == "BUY"]
+            if not trades:
+                return
         if getattr(self, "capital_hold", None):
             return
         try:
@@ -116,18 +139,52 @@ class RebalanceMixin:
                                 f"(${need:,.2f} needed)")
             return
         scale = min(1.0, (budget * 0.995) / need) if need > 0 else 0.0
-        meta["passes"] = meta.get("passes", 0) + 1
-        self.db.upsert_sleeve_state(sid, meta=meta)
+        if not frac:
+            meta["passes"] = meta.get("passes", 0) + 1
+            self.db.upsert_sleeve_state(sid, meta=meta)
+        placed = 0
         for sym, side, qty in trades:
+            if frac and sym not in whole_only:
+                usd = math.floor(qty * scale * prices[sym] * 100 + 1e-6) / 100
+                if usd >= max(float(self.s.sleeve_fractional_min_usd),
+                              min(self.s.sleeve_min_trade_usd, budget)):
+                    placed += await self._send_amount(sid, sym, usd, prices[sym], "rebalance")
+                continue
             q = int(math.floor(qty * scale))
             if q >= 1 and q * prices[sym] >= min(self.s.sleeve_min_trade_usd, budget):
-                await self._send_chunks(sid, sym, side, q, prices[sym], "rebalance")
+                placed += await self._send_chunks(sid, sym, side, q, prices[sym], "rebalance")
+        if frac:
+            if not placed and bp is not None and bp < cash:
+                self._warn_once(sid, f"Sleeve {sid}: waiting for buying power (${bp:,.2f} available, "
+                                     f"sleeve cash ${cash:,.2f})")
+                return                          # nothing sent: this is not a pass
+            meta["passes"] = meta.get("passes", 0) + 1
+            self.db.upsert_sleeve_state(sid, meta=meta)
+        if placed:
+            self._live_rebalance_alert(sid, [(s, sd, q * scale) for s, sd, q in trades], prices)
+
+    def _live_rebalance_alert(self, sid: str, trades: list, prices: dict) -> None:
+        """Live account only: one warn alert per sleeve and month, once an order was actually placed."""
+        if not self.s.is_live:
+            return
+        month = now_et().strftime("%Y-%m")
+        key = f"sleeve_live_alert:{sid}"
+        if self.db.get_kv(key) == month:
+            return
+        self.db.set_kv(key, month)
+        sells = [(s, q) for s, side, q in trades if side == "SELL"]
+        buys = [(s, q) for s, side, q in trades if side == "BUY"]
+        sx = sum(q * prices[s] for s, q in sells)
+        by = sum(q * prices[s] for s, q in buys)
+        self.db.log("warn", f"LIVE {registry.get(sid).name}: rebalancing now ({len(sells)} sells ${sx:,.0f}, "
+                            f"{len(buys)} buys ${by:,.0f})", alert=True)
 
     # ------------------------------------------------------------------ gradual targets
     def target_equity(self) -> float | None:
         """Equal share of live net liquidation across the enabled non-swing sleeves plus swing."""
         nl = (self.last_values.get("total") or {}).get("equity")
-        return nl / (len(self.enabled_ids()) + 1) if nl and nl > 0 else None
+        n = len(self.enabled_ids()) + (1 if self.s.swing_enabled else 0)
+        return nl / n if nl and nl > 0 and n else None
 
     def _shift_capital(self, sid: str, d: float) -> None:
         st = self.db.sleeve_state(sid) or {}
@@ -145,6 +202,8 @@ class RebalanceMixin:
 
     def release_cash(self, sid: str, amount: float, why: str) -> None:
         """Move cash a sleeve no longer needs to VAA (up to its target), the rest to swing."""
+        if self.sole_sleeve():
+            return                              # the sleeve owns the whole account: nothing to release
         amount = round(min(amount, self._cash(sid)), 2)
         tgt = self.target_equity()
         floor = max(float(self.s.sleeve_min_trade_usd), 0.01 * tgt) if tgt else float(self.s.sleeve_min_trade_usd)
@@ -179,16 +238,52 @@ class RebalanceMixin:
             meta["passes"] = 0
             self.db.upsert_sleeve_state("vaa", last_rebalance=None, meta=meta)
 
-    async def _send_chunks(self, sid: str, sym: str, side: str, qty: int, price: float, why: str) -> None:
+    def _cap_usd(self) -> float:
         s = self.s
-        cap_usd = min([c for c in (s.max_order_usd, getattr(s, "max_order_notional", 0)) if c] or [0])
+        return min([c for c in (s.max_order_usd, getattr(s, "max_order_notional", 0)) if c] or [0])
+
+    async def _send_amount(self, sid: str, sym: str, usd: float, price: float, why: str) -> int:
+        cap_usd = self._cap_usd()
+        placed = 0
+        min_usd = float(self.s.sleeve_fractional_min_usd)
+        for piece in rebalance.chunks_usd(usd, cap_usd):
+            if piece < min_usd:
+                continue
+            if await self._place_stock(sid, sym, "BUY", 0, price, why, amount=piece):
+                placed += 1
+        return placed
+
+    async def _send_chunks(self, sid: str, sym: str, side: str, qty: float, price: float, why: str) -> int:
+        s = self.s
+        cap_usd = self._cap_usd()
         unit = price * (1 + 2 * OFFSET_BPS / 1e4)
         if side == "BUY" and cap_usd and unit > cap_usd:
             # one share already breaks MAX_ORDER_USD: the guard would refuse every piece
             self.db.log("warn", f"Sleeve {sid}: cannot buy {sym} at ~${unit:,.2f}/share with MAX_ORDER_USD="
                                 f"{cap_usd:,.0f}; raise it before enabling sleeves", alert=True)
-            return
+            return 0
+        if side == "SELL" and s.sleeve_fractional:
+            dec = int(s.sleeve_fractional_decimals)
+            unit = price                        # a sell limit sits below the reference price
+            if s.sleeve_fractional_sell == "split":
+                whole = int(math.floor(qty + 1e-9))
+                parts = [float(q) for q in rebalance.chunks(whole, unit, cap_usd, s.max_order_qty)] if whole else []
+                rest = rebalance.floor_dec(qty - whole, dec)
+                if rest > 0:
+                    parts += rebalance.frac_chunks(rest, unit, cap_usd, s.max_order_qty, dec)
+            else:
+                parts = rebalance.frac_chunks(qty, unit, cap_usd, s.max_order_qty, dec)
+            if not parts:
+                self._warn_once(sid, f"Sleeve {sid}: cannot size a {sym} sell of {qty} (order caps too small)")
+                return 0
+            n = 0
+            for q in parts:
+                if await self._place_stock(sid, sym, side, int(q) if abs(q - round(q)) < 1e-9 else q, price, why):
+                    n += 1
+            return n
         whole = int(math.floor(qty + 1e-9))
+        n = 0
         for q in rebalance.chunks(whole, unit, cap_usd, s.max_order_qty):
-            await self._place_stock(sid, sym, side, int(q), price, why)
-
+            if await self._place_stock(sid, sym, side, int(q), price, why):
+                n += 1
+        return n

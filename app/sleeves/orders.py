@@ -6,8 +6,16 @@ from ._common import *  # noqa: F401,F403
 
 class OrdersMixin:
     # ------------------------------------------------------------------ orders
-    async def _place_stock(self, sid: str, sym: str, side: str, qty: int, ref: float, why: str) -> int:
-        """Send one marketable limit (already chunked). Returns the sleeve order id."""
+    async def _place_stock(self, sid: str, sym: str, side: str, qty: float, ref: float, why: str,
+                           amount: float | None = None) -> int:
+        """Send one marketable limit (already chunked). Returns the sleeve order id.
+
+        ``amount`` (fractional BUY only) sends a dollar-amount order; ``qty`` is then the estimate.
+        """
+        s = self.s
+        frac = bool(getattr(s, "sleeve_fractional", False))
+        dec = int(getattr(s, "sleeve_fractional_decimals", 4))
+        market = getattr(s, "sleeve_fractional_order_type", "limit") == "market"
         q = await self._quote(sym)
         bid, ask = (q.bid, q.ask) if q else (None, None)
         if side == "BUY":
@@ -15,13 +23,27 @@ class OrdersMixin:
         else:
             px = (bid or ref) * (1 - OFFSET_BPS / 1e4)
         px = round(px, 2)
+        if amount is not None:
+            qty = rebalance.floor_dec(amount / px, dec)
         if side == "BUY":
             try:
                 buying_power = await _fresh_buying_power(self.s, self.broker)
             except ValueError as exc:
                 self._warn_once(sid, f"Sleeve {sid}: BUY {qty} {sym} not sent: {exc}")
                 return 0
-            if buying_power is not None and float(qty) * px > max(0.0, buying_power) + 0.005:
+            if amount is not None:
+                if buying_power is not None and amount > max(0.0, buying_power) + 0.005:
+                    fit = math.floor(max(0.0, buying_power) * 0.995 * 100) / 100
+                    if fit >= float(s.sleeve_fractional_min_usd) and fit > 0:
+                        self.db.log("info", f"Sleeve {sid}: BUY ${amount:,.2f} {sym} reduced to ${fit:,.2f} "
+                                            f"to fit buying power ${buying_power:,.2f}")
+                        amount = fit
+                        qty = rebalance.floor_dec(amount / px, dec)
+                    else:
+                        self._warn_once(sid, f"Sleeve {sid}: buys waiting for buying power "
+                                             f"(${buying_power:,.2f} available, {sym} needs ${amount:,.2f})")
+                        return 0
+            elif buying_power is not None and float(qty) * px > max(0.0, buying_power) + 0.005:
                 fit = int(max(0.0, buying_power) // px)
                 if fit >= 1 and fit * px >= self.s.sleeve_min_trade_usd:
                     self.db.log("info", f"Sleeve {sid}: BUY {qty} {sym} reduced to {fit} to fit buying power "
@@ -32,11 +54,25 @@ class OrdersMixin:
                                          f"(${buying_power:,.2f} available, {sym} needs ${qty * px:,.2f})")
                     return 0
         coid = registry.coid_for(sid)
-        oid = self.db.add_sleeve_order(sid, sym, "stock", side, qty, px, coid, reason=why)
+        fractional_sell = side == "SELL" and frac and abs(qty - round(qty)) > 1e-9
+        meta = {"entrust": "AMOUNT", "amount": amount} if amount is not None else None
+        oid = self.db.add_sleeve_order(sid, sym, "stock", side, qty, px, coid, reason=why, meta=meta)
         if side == "SELL":          # shares leave the sleeve when the sell is sent (see module doc)
             self._adjust_holding(sid, sym, -qty, None)
         try:
-            await self.broker.place_order(sym, side, qty, px, coid, trading_session="CORE")
+            if amount is not None:
+                await self.broker.place_order(sym, "BUY", qty, px, coid, entrust_type="AMOUNT",
+                                              total_cash_amount=amount, trading_session="CORE",
+                                              order_type="MARKET" if market else "LIMIT")
+            elif fractional_sell:
+                await self.broker.place_order(sym, side, qty, px, coid, trading_session="CORE",
+                                              order_type="MARKET" if market else "LIMIT")
+            else:
+                if frac and market:
+                    await self.broker.place_order(sym, side, qty, px, coid, trading_session="CORE",
+                                                  order_type="MARKET")
+                else:
+                    await self.broker.place_order(sym, side, qty, px, coid, trading_session="CORE")
         except BrokerError as e:
             if e.transport:
                 self.db.update_sleeve_order(oid, status="working", reason=f"{why}; no reply: {e}")
@@ -45,9 +81,22 @@ class OrdersMixin:
                 if side == "SELL":
                     self._adjust_holding(sid, sym, qty, None)
                 self.db.log("warn", f"Sleeve {sid}: {side} {qty} {sym} rejected: {e}")
+                if amount is not None and re.search(r"fraction", str(e), re.I):
+                    key = f"sleeve_whole_only:{sid}"
+                    cur = list(self.db.get_kv(key) or [])
+                    if sym not in cur:
+                        cur.append(sym)
+                        self.db.set_kv(key, cur)
+                    msg = f"{sym} refuses fractional orders; it will be bought in whole shares when affordable"
+                    self.db.log("warn", f"Sleeve {sid}: {msg}", alert=True)
+                    self._event(sid, "fractional", msg)
             return oid
         self.db.update_sleeve_order(oid, status="working")
-        self.db.log("info", f"Sleeve {registry.get(sid).name}: {side} {qty} {sym} @ {px:.2f} ({why})")
+        if amount is not None:
+            self.db.log("info", f"Sleeve {registry.get(sid).name}: BUY ${amount:,.2f} of {sym} "
+                                f"(~{qty} sh @ {px:.2f}) ({why})")
+        else:
+            self.db.log("info", f"Sleeve {registry.get(sid).name}: {side} {qty} {sym} @ {px:.2f} ({why})")
         return oid
 
     def _warn_once(self, sid: str, msg: str) -> None:
@@ -102,6 +151,14 @@ class OrdersMixin:
                 log.warning("sleeve sync: %s filled %s but no fill price reported; retrying next sync",
                             r["client_order_id"], new)
                 continue                         # never book at the limit price
+            if st == "FILLED" and _meta(r).get("entrust") == "AMOUNT" and (filled <= 1e-9 or not px)                     and float(r.get("filled_qty") or 0) <= 1e-9:
+                # never mark an AMOUNT order filled while booking nothing: leave it working and alert once
+                alerted = self.__dict__.setdefault("_amount_alerted", set())
+                if r["client_order_id"] not in alerted:
+                    alerted.add(r["client_order_id"])
+                    self.db.log("error", f"AMOUNT order {r['client_order_id']} FILLED without fill qty/price; "
+                                         "not booked", alert=True)
+                continue
             if new > 1e-9 and px:
                 self._apply_fill(r, new, px)
                 self.db.update_sleeve_order(r["id"], filled_qty=filled, avg_fill_price=px)

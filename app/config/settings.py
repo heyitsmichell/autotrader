@@ -414,6 +414,13 @@ class Settings:
     sleeve_putwrite_dte: int = 30              # SLEEVE_PUTWRITE_DTE: target days to expiry
     sleeve_min_trade_usd: float = 1000.0       # SLEEVE_MIN_TRADE_USD: smaller rebalance trades are skipped
     sleeve_rebalance_after_et: str = "10:00"   # SLEEVE_REBALANCE_AFTER_ET: rebalances wait until this ET time
+    swing_enabled: bool = True                 # SWING_ENABLED: false = the swing engine is off (use with exactly one sleeve: it then owns the whole account)
+    sleeve_fractional: bool = False            # SLEEVE_FRACTIONAL: sleeve buys use fractional (dollar-amount) orders, sells use fractional quantities
+    sleeve_fractional_min_usd: float = 5.0     # SLEEVE_FRACTIONAL_MIN_USD: smallest fractional sleeve buy in dollars
+    sleeve_fractional_decimals: int = 4        # SLEEVE_FRACTIONAL_DECIMALS: share decimals for fractional sleeve quantities (0-6)
+    sleeve_fractional_order_type: str = "limit"  # SLEEVE_FRACTIONAL_ORDER_TYPE: limit or market for fractional sleeve orders
+    sleeve_fractional_sell: str = "qty"        # SLEEVE_FRACTIONAL_SELL: qty or split (whole-share order plus a fractional-rest order)
+    sleeve_price_fallback_yahoo: bool = False  # SLEEVE_PRICE_FALLBACK_YAHOO: use the last Yahoo close when the broker has no sleeve price
     shadows_enabled: bool = False              # SHADOWS_ENABLED: run virtual-money shadow strategies (no orders)
     shadow_start_capital: float = 500000.0     # SHADOW_START_CAPITAL: virtual cash each shadow starts with
 

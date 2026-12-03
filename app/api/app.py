@@ -133,7 +133,7 @@ async def _startup(app: FastAPI, stack: AsyncExitStack) -> None:
     await engine.start_workers()
     reg("risk loop", engine.stop_risk_loop)
     await engine.start_risk_loop()
-    if broker.connected:
+    if broker.connected and getattr(settings, "swing_enabled", True):
         # Throttle startup research scan: skip if last scan was recent (within 10 minutes)
         try:
             last_refresh = db.get_kv("research_last_refresh")
@@ -186,7 +186,7 @@ async def _startup(app: FastAPI, stack: AsyncExitStack) -> None:
     reg("risk loop", engine.stop_risk_loop)
     publisher = asyncio.create_task(stream.publisher_loop(app))
     reg("publisher", lambda: _cancel_and_wait(publisher))
-    if settings.broker_mode != "mock":     # warm the slow Yahoo caches behind the Research tab
+    if settings.broker_mode != "mock" and getattr(settings, "swing_enabled", True):     # warm the slow Yahoo caches behind the Research tab
         from .. import research_views as _rv
         warm = asyncio.create_task(_rv.warm_cache(30.0, every=_rv.CACHE_SECONDS - 300))
         reg("research warm-up", lambda: _cancel_and_wait(warm))

@@ -376,13 +376,14 @@ async def test_flatten_symbol_extended_uses_session_price(monkeypatch):
     assert sold["limit"] == round(90.0 * (1 - fl.FLATTEN_EXTENDED_SLIPPAGE_PCT / 100), 2)
 
 
-async def test_run_guard_blocks_second_call():
+async def test_run_guard_blocks_second_call(monkeypatch):
     from app.api import controls
     started = []
 
     class Eng:
         kill_switch = False
         running = False
+        s = SimpleNamespace(swing_enabled=True)
 
         def run_cycle(self, why):
             async def c():
@@ -393,8 +394,9 @@ async def test_run_guard_blocks_second_call():
     state = SimpleNamespace(broker=SimpleNamespace(connected=True))
     req = SimpleNamespace(app=SimpleNamespace(state=state))
     import app.api.controls as c
-    c.engine = lambda r: Eng()
-    c.background = lambda r, coro: asyncio.create_task(coro)
+    eng = Eng()
+    monkeypatch.setattr(c, "engine", lambda r: eng)
+    monkeypatch.setattr(c, "background", lambda r, coro: asyncio.create_task(coro))
     await controls.run_now(req)
     with pytest.raises(Exception):
         await controls.run_now(req)

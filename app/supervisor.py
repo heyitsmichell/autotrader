@@ -284,7 +284,7 @@ class Supervisor:
     # -- 3. scheduler ----------------------------------------------------------
     def auto_start_scheduler(self) -> None:
         e = self.engine
-        if (self.s.auto_start_scheduler and not e.kill_switch and not e.scheduler_on
+        if (self.s.auto_start_scheduler and getattr(self.s, "swing_enabled", True) and not e.kill_switch and not e.scheduler_on
                 and not e.scheduler_stopped_by_user):
             e.start_scheduler()
 

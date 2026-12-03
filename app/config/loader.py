@@ -396,6 +396,13 @@ def load_settings() -> Settings:
         sleeve_putwrite_dte=max(7, min(90, _int("SLEEVE_PUTWRITE_DTE", 30))),
         sleeve_min_trade_usd=max(0.0, _float("SLEEVE_MIN_TRADE_USD", 1000.0)),
         sleeve_rebalance_after_et=_str("SLEEVE_REBALANCE_AFTER_ET", "10:00"),
+        swing_enabled=_bool("SWING_ENABLED", True),
+        sleeve_fractional=_bool("SLEEVE_FRACTIONAL", False),
+        sleeve_fractional_min_usd=max(0.0, _float("SLEEVE_FRACTIONAL_MIN_USD", 5.0)),
+        sleeve_fractional_decimals=max(0, min(6, _int("SLEEVE_FRACTIONAL_DECIMALS", 4))),
+        sleeve_fractional_order_type=_choice("SLEEVE_FRACTIONAL_ORDER_TYPE", "limit", ("limit", "market")),
+        sleeve_fractional_sell=_choice("SLEEVE_FRACTIONAL_SELL", "qty", ("qty", "split")),
+        sleeve_price_fallback_yahoo=_bool("SLEEVE_PRICE_FALLBACK_YAHOO", False),
         shadows_enabled=_bool("SHADOWS_ENABLED", False),
         shadow_start_capital=max(0.0, _float("SHADOW_START_CAPITAL", 500000.0)),
     )

@@ -117,7 +117,7 @@ def swing_rows(rows: list[dict], reserved: dict[str, float] | None) -> list[dict
             out.append(r)
             continue
         left = held - res
-        if left < 1e-9:
+        if left < 1e-4:
             continue
         f = left / held
         out.append({**r, "qty": left, "sleeve_qty": res,

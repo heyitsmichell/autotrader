@@ -86,6 +86,8 @@ GROUP_FIELDS: dict[str, tuple[str, ...]] = {
         "sleeve_momentum_enabled", "sleeve_putwrite_enabled", "sleeve_vaa_enabled",
         "sleeve_momentum_n", "sleeve_putwrite_underlying", "sleeve_putwrite_delta",
         "sleeve_putwrite_dte", "sleeve_min_trade_usd", "sleeve_rebalance_after_et",
+        "sleeve_fractional", "sleeve_fractional_min_usd", "sleeve_fractional_decimals",
+        "sleeve_fractional_order_type", "sleeve_fractional_sell", "sleeve_price_fallback_yahoo",
         "shadows_enabled",
     ),
     "NewsSettings": (

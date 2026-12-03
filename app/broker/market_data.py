@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 
 from ..market import order_session
@@ -13,6 +14,8 @@ from .parsers import (STOCK_ACCOUNT_CLASSES, parse_accounts, parse_bars, parse_b
                       live_price_for_session, parse_positions, parse_snapshot)
 
 log = logging.getLogger(__name__)
+
+_NOT_SUBSCRIBED_RE = re.compile(r"MARKET_DATA_NOT_SUBSCRIBED|subscribe to STOCK QUOTES", re.I)
 
 
 async def fetch_bars_many(broker, symbols, count: int, *, errors: dict | None = None,
@@ -84,6 +87,8 @@ class MarketDataMixin(_Host):
 
         if not _from_cache():
             return result
+        if time.time() < getattr(self, "_snapshot_block_until", 0):
+            return result   # Webull market data not subscribed: don't hammer the API (see below)
 
         # One batch at a time. Callers that waited re-check the cache, so 17 symbols asked for
         # at once become one request instead of 17 (the cause of the 429s).
@@ -117,7 +122,14 @@ class MarketDataMixin(_Host):
                     result[sym] = data
             except BrokerError as e:
                 # On error, return whatever we have (may be partial); callers handle missing data
-                log.warning(f"Batch snapshot fetch failed: {e}")
+                if _NOT_SUBSCRIBED_RE.search(str(e)):
+                    now = time.time()
+                    if now >= getattr(self, "_snapshot_block_until", 0):
+                        log.warning("Webull market data not subscribed: broker quotes paused for 10 min "
+                                    "(prices come from the Yahoo fallback where enabled)")
+                    self._snapshot_block_until = now + 600
+                else:
+                    log.warning(f"Batch snapshot fetch failed: {e}")
 
         return result
 
@@ -313,7 +325,7 @@ def subtract_reserved(raw: dict[str, float], provider) -> dict[str, float]:
     out: dict[str, float] = {}
     for sym, qty in raw.items():
         left = qty - float(reserved.get(sym, 0.0)) if qty > 0 else qty
-        if qty > 0 and left < 1e-9:
+        if qty > 0 and left < 1e-4:
             continue
         out[sym] = left
     return out

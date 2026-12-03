@@ -11,7 +11,7 @@ class ViewsMixin:
         st = self.db.sleeve_state(d.id) or {}
         v = values.get(d.id) or {}
         eq = v.get("equity")
-        enabled = s.sleeves_enabled and (d.id == "swing" or d.id in self.enabled_ids())
+        enabled = s.sleeves_enabled and ((d.id == "swing" and s.swing_enabled) or d.id in self.enabled_ids())
         s0 = st.get("start_capital")
         if d.id == "swing":
             start = float(s0 or 0)
@@ -85,7 +85,8 @@ class ViewsMixin:
         """Every sleeve (swing included) aims for net liq / (enabled non-swing sleeves + 1)."""
         if not net_liq or net_liq <= 0 or not self.s.sleeves_enabled:
             return None
-        return round(net_liq / (len(self.enabled_ids()) + 1), 2)
+        n = len(self.enabled_ids()) + (1 if self.s.swing_enabled else 0)
+        return round(net_liq / n, 2) if n else None
 
     def _add_target(self, x: dict, tgt: float | None) -> None:
         x["target"], x["target_note"] = None, None

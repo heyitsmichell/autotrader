@@ -19,7 +19,11 @@ param(
     # and data/backtests). Code-only pushes skip data/, so without this the Backtests tab on the server
     # goes stale. No restart: the API reads these files on each request.
     [switch]$Research,
-    [string]$Key = "$env:USERPROFILE\.ssh\oracle_trader.key"
+    [string]$Key = "$env:USERPROFILE\.ssh\oracle_trader.key",
+    # A second instance on the same server (e.g. the live account): folder under ~ and systemd unit.
+    # Only -CodeOnly is allowed for it (see the guard below).
+    [string]$RemoteDir = "trader",
+    [string]$Service = "ai-trader"
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,6 +35,12 @@ function Invoke-Remote([string]$Cmd) {
     if ($LASTEXITCODE -ne 0) { throw "Command on the server failed: $Cmd" }
 }
 
+if ($RemoteDir -ne "trader" -and -not $CodeOnly) {
+    throw "A non-default instance only accepts -CodeOnly (never copies this PC's .env, data or conf)"
+}
+if ($RemoteDir -notmatch '^[A-Za-z0-9._-]+$' -or $Service -notmatch '^[A-Za-z0-9._@-]+$') {
+    throw "RemoteDir and Service may only contain letters, digits and . _ - (@ for Service)"
+}
 if (-not (Test-Path $Key)) { throw "SSH key not found: $Key (see deploy\oracle\README.md)" }
 if (-not (Test-Path (Join-Path $Root "web\out\index.html"))) {
     throw "web\out is missing. Build the dashboard first: cd web; npm run build"
@@ -50,7 +60,7 @@ if (-not $CodeOnly -and -not $Research) {
         throw "Something is still listening on port 8000. Run Stop_Trader.bat first."
     }
     # Fail closed: if ssh itself fails we cannot know the server is empty.
-    $probe = & ssh @SshOpts $Server "for p in data/trader.db .env conf; do if [ -e ~/trader/`$p ]; then echo EXISTS:`$p; fi; done; echo PROBE_DONE"
+    $probe = & ssh @SshOpts $Server "for p in data/trader.db .env conf; do if [ -e ~/$RemoteDir/`$p ]; then echo EXISTS:`$p; fi; done; echo PROBE_DONE"
     if ($LASTEXITCODE -ne 0) { throw "Could not check the server (ssh exit $LASTEXITCODE); refusing a full push." }
     if (-not ($probe -contains "PROBE_DONE")) { throw "Server check gave no result; refusing a full push." }
     if ($probe -match "^EXISTS:") {
@@ -75,7 +85,7 @@ if ($Research) {
     try {
         & scp @SshOpts $archive "${Server}:trader_research.tgz"
         if ($LASTEXITCODE -ne 0) { throw "Upload failed" }
-        Invoke-Remote "mkdir -p ~/trader && tar -xzf ~/trader_research.tgz -C ~/trader && rm ~/trader_research.tgz && echo 'Research results synced (no restart needed).'"
+        Invoke-Remote "mkdir -p ~/$RemoteDir && tar -xzf ~/trader_research.tgz -C ~/$RemoteDir && rm ~/trader_research.tgz && echo 'Research results synced (no restart needed).'"
     } finally {
         Remove-Item $archive, $list -Force -ErrorAction SilentlyContinue
     }
@@ -118,23 +128,23 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Upload failed" }
 
     Write-Host "Unpacking on the server..."
-    Invoke-Remote ("mkdir -p ~/trader && tar -xzf ~/trader_push.tgz -C ~/trader && rm ~/trader_push.tgz" +
-        " && find ~/trader -name '*.sh' -not -path '*/.venv/*' -exec sed -i 's/\r$//' {} +" +
-        " && if [ -f ~/trader/.env ]; then sed -i 's/\r$//' ~/trader/.env && chmod 600 ~/trader/.env; fi")
+    Invoke-Remote ("mkdir -p ~/$RemoteDir && tar -xzf ~/trader_push.tgz -C ~/$RemoteDir && rm ~/trader_push.tgz" +
+        " && find ~/$RemoteDir -name '*.sh' -not -path '*/.venv/*' -exec sed -i 's/\r$//' {} +" +
+        " && if [ -f ~/$RemoteDir/.env ]; then sed -i 's/\r$//' ~/$RemoteDir/.env && chmod 600 ~/$RemoteDir/.env; fi")
 
     if ($CodeOnly) {
         # Back up the live DB first; abort (no restart) if the backup fails.
-        Invoke-Remote ("cd ~/trader && if [ -f data/trader.db ] && [ -x .venv/bin/python ]; then .venv/bin/python scripts/backup_db.py data/trader.db --keep 10 || exit 1; fi")
-        Invoke-Remote ("cd ~/trader && if [ ! -x .venv/bin/python ]; then echo 'Not set up yet: run  bash deploy/oracle/server_setup.sh  on the server.'; exit 0; fi" +
+        Invoke-Remote ("cd ~/$RemoteDir && if [ -f data/trader.db ] && [ -x .venv/bin/python ]; then .venv/bin/python scripts/backup_db.py data/trader.db --keep 10 || exit 1; fi")
+        Invoke-Remote ("cd ~/$RemoteDir && if [ ! -x .venv/bin/python ]; then echo 'Not set up yet: run  bash deploy/oracle/server_setup.sh  on the server.'; exit 0; fi" +
             " && .venv/bin/python -m pip install -q pip==26.3" +
             " && .venv/bin/python -m pip install -q -r requirements.txt -c requirements.lock" +
-            " && if systemctl --user is-active --quiet ai-trader; then systemctl --user restart ai-trader && echo 'Bot restarted with the new code.';" +
-            " else echo 'Bot is not running; start it with: systemctl --user start ai-trader'; fi")
+            " && if systemctl --user is-active --quiet $Service; then systemctl --user restart $Service && echo 'Bot restarted with the new code.';" +
+            " else echo 'Bot is not running; start it with: systemctl --user start $Service'; fi")
     } else {
         Write-Host ""
         Write-Host "Done. Next, on the server (ssh -i $Key $Server):"
-        Write-Host "  cd ~/trader && bash deploy/oracle/server_setup.sh   (only if not done before)"
-        Write-Host "  ./auth.sh && systemctl --user start ai-trader"
+        Write-Host "  cd ~/$RemoteDir && bash deploy/oracle/server_setup.sh   (only if not done before)"
+        Write-Host "  ./auth.sh && systemctl --user start $Service"
     }
 } finally {
     Remove-Item $archive -Force -ErrorAction SilentlyContinue

@@ -18,6 +18,8 @@ ERROR_PREFIXES = (
 STOCK_ACCOUNT_CLASSES = {
     "INDIVIDUAL_CASH", "INDIVIDUAL_MARGIN", "ROTH_IRA", "TRADITIONAL_IRA",
     "ROLLOVER_IRA", "MANAGED_ROTH_IRA", "MANAGED_TRADITIONAL_IRA",
+    # Webull Singapore (region_config.py)
+    "INDIVIDUAL_MRGN", "INDIVIDUAL_US_MARGIN",
 }
 
 # ---------------------------------------------------------------------------

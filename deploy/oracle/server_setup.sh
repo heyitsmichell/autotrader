@@ -5,8 +5,14 @@
 #
 # It does NOT start the bot. Log in to Webull first (./auth.sh), then:
 #   systemctl --user start ai-trader
+#
+# Second instance (e.g. the live account): run it from that instance's folder with
+#   SERVICE_NAME=ai-trader-live WITH_ML=0 bash deploy/oracle/server_setup.sh
+# SERVICE_NAME defaults to ai-trader, WITH_ML to 1 (install PyTorch for the ML entry model).
 
 set -euo pipefail
+SERVICE_NAME="${SERVICE_NAME:-ai-trader}"
+WITH_ML="${WITH_ML:-1}"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 
@@ -38,7 +44,11 @@ export PYTHONUTF8=1
 source ./_bootstrap.sh
 ensure_venv
 # PyTorch for the ML entry model (Results tab: train / score). CPU wheels exist for ARM64.
-"$VENV_PY" -m pip install -q -r requirements-ml.txt
+if [ "$WITH_ML" = "1" ]; then
+  "$VENV_PY" -m pip install -q -r requirements-ml.txt
+else
+  echo "WITH_ML=$WITH_ML: skipping PyTorch (requirements-ml.txt)."
+fi
 # The dashboard is built on the PC and copied over, so the server needs no Node.js.
 if [ ! -f "$ROOT/web/out/index.html" ]; then
   echo "WARNING: web/out is missing, so the dashboard page will not load." >&2
@@ -47,9 +57,9 @@ fi
 
 echo "== 5/5 Background service (starts on boot, restarts after a crash) =="
 mkdir -p "$HOME/.config/systemd/user" "$ROOT/data" "$ROOT/logs"
-cat > "$HOME/.config/systemd/user/ai-trader.service" <<EOF
+cat > "$HOME/.config/systemd/user/$SERVICE_NAME.service" <<EOF
 [Unit]
-Description=AI Trader
+Description=AI Trader ($SERVICE_NAME)
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=600
@@ -76,14 +86,14 @@ EOF
 # "linger" keeps your user services running when you are not logged in over SSH.
 sudo loginctl enable-linger "$USER"
 systemctl --user daemon-reload
-systemctl --user enable ai-trader >/dev/null
+systemctl --user enable "$SERVICE_NAME" >/dev/null
 echo "Service installed and enabled (not started yet)."
 
-cat <<'EOF'
+cat <<EOF
 
 Setup done. Next:
   1. ./auth.sh                          (approve the request in the Webull app)
-  2. systemctl --user start ai-trader
-  3. systemctl --user status ai-trader  (should say "active (running)")
+  2. systemctl --user start $SERVICE_NAME
+  3. systemctl --user status $SERVICE_NAME  (should say "active (running)")
   4. tail -f logs/app.log               (Ctrl+C to stop watching)
 EOF

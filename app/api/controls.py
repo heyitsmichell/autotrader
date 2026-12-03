@@ -18,6 +18,8 @@ async def run_now(request: Request):
         raise HTTPException(409, "Broker is not connected")
     if eng.kill_switch:
         raise HTTPException(409, "Kill switch is on")
+    if not getattr(getattr(eng, "s", None), "swing_enabled", True):
+        raise HTTPException(409, "Run skipped: the swing engine is off")
     if eng.running:
         raise HTTPException(409, "A run is already in progress")
     # synchronous guard: set before anything awaits, so two quick calls cannot both start a cycle

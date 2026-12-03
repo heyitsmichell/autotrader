@@ -11,6 +11,9 @@ import Segmented from "@/components/ui/Segmented";
 import { sleeveColor } from "./sleeveColors";
 import css from "./Strategies.module.css";
 
+const qty = (v: number | null | undefined) =>
+  v != null && Number.isFinite(v) && !Number.isInteger(v) ? num(v, 4) : num(v, 0);
+
 const tone = (v: number | null | undefined) => (v == null || v === 0 ? "" : v > 0 ? css["gain"] : css["loss"]);
 
 export default function SleeveDetail({ api, sleeves, id, onSelect, middle, onConfirm, onAction }: {
@@ -64,7 +67,7 @@ export default function SleeveDetail({ api, sleeves, id, onSelect, middle, onCon
       {d.holdings?.length ? <div className={css["scroll"]}><table className={css["dtbl"]}>
         <thead><tr><th>Symbol</th><th>Qty</th><th>Last</th><th>Value</th><th>Weight / target</th><th>Unrealized $</th><th>Unrealized %</th></tr></thead>
         <tbody>{d.holdings.map(h => <tr key={h.symbol}>
-          <td>{h.symbol}</td><td>{num(h.qty, 0)}</td><td>{money(h.last)}</td><td>{money(h.market_value)}</td>
+          <td>{h.symbol}</td><td>{qty(h.qty)}</td><td>{money(h.last)}</td><td>{money(h.market_value)}</td>
           <td>{h.weight_pct == null ? "—" : pct(h.weight_pct, { sign: false, digits: 1 })} / {h.target_weight_pct == null ? "—" : pct(h.target_weight_pct, { sign: false, digits: 1 })}</td>
           <td className={tone(h.unrealized_pnl)}>{money(h.unrealized_pnl, { sign: true })}</td>
           <td className={tone(h.unrealized_pct)}>{pct(h.unrealized_pct)}</td>
@@ -81,7 +84,7 @@ export default function SleeveDetail({ api, sleeves, id, onSelect, middle, onCon
       {d.orders?.length ? <div className={css["scroll"]}><table className={css["dtbl"]}>
         <thead><tr><th>Time</th><th>Side</th><th>Symbol</th><th>Qty</th><th>Price</th><th>Status</th></tr></thead>
         <tbody>{d.orders.slice(0, 20).map((o, i) => <tr key={`${o.ts}-${i}`}>
-          <td>{dateTime(o.ts)}</td><td>{o.side}</td><td>{o.symbol}</td><td>{num(o.qty, 0)}</td>
+          <td>{dateTime(o.ts)}</td><td>{o.side}</td><td>{o.symbol}</td><td>{qty(o.qty)}</td>
           <td>{money(o.avg_fill_price ?? o.limit_price)}</td><td>{o.status}</td></tr>)}</tbody>
       </table></div> : <Empty>No orders yet.</Empty>}
 

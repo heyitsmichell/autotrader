@@ -125,6 +125,8 @@ class Workers:
 
     # -- research ------------------------------------------------------------------
     async def research_pass(self) -> bool:
+        if not getattr(self.eng.s, "swing_enabled", True):
+            return False
         research = self.eng.research
         if research is None or getattr(research, "_task", None) is not None:
             return False        # the service runs its own scan loop
@@ -150,6 +152,8 @@ class Workers:
 
     # -- read-only scanner history (no orders) ---------------------------------------
     async def scanner_log_pass(self) -> dict:
+        if not getattr(self.eng.s, "swing_enabled", True):
+            return {}
         from ..scanner_log import log_scanners
         return await log_scanners(self.eng)
 

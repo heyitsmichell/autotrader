@@ -62,6 +62,41 @@ def daily_closes(symbols: list[str], period: str = "18mo") -> pd.DataFrame:
     return clean_closes(close.dropna(axis=1, how="all"))
 
 
+def last_prices(symbols: list[str], at=None) -> dict[str, float]:
+    """Latest known price per symbol (unadjusted), for PRICING orders (not ranking).
+
+    Unlike ``daily_closes`` this keeps today's in-progress bar. While the regular session is open a
+    symbol whose last bar is not dated today (ET) is skipped, so nothing is priced off yesterday's close.
+    """
+    import yfinance as yf
+    from .. import market
+    syms = sorted({str(x).upper() for x in symbols})
+    if not syms:
+        return {}
+    raw = yf.download(syms, period="5d", interval="1d", auto_adjust=False, progress=False,
+                      threads=True, group_by="column")
+    if raw is None or raw.empty:
+        return {}
+    close = raw["Close"] if isinstance(raw.columns, pd.MultiIndex) else raw[["Close"]].rename(
+        columns={"Close": syms[0]})
+    close = close.sort_index()
+    close.columns = [str(c).upper() for c in close.columns]
+    now = at or market.now_et()
+    core = market.order_session(now) == "CORE"
+    today = now.date()
+    out: dict[str, float] = {}
+    for sym in close.columns:
+        col = close[sym].dropna()
+        if not len(col):
+            continue
+        if core and pd.Timestamp(col.index[-1]).date() != today:
+            continue
+        v = float(col.iloc[-1])
+        if v > 0:
+            out[sym] = v
+    return out
+
+
 def daily_ohlc(symbols: list[str], period: str = "18mo") -> dict[str, pd.DataFrame]:
     """Adjusted daily opens and closes: {"open": DataFrame, "close": DataFrame}, same layout as daily_closes."""
     import yfinance as yf

@@ -70,6 +70,20 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
               "vaa": s.sleeve_vaa_enabled}
         return [i for i in registry.NON_SWING if on.get(i)]
 
+    def sole_sleeve(self) -> str | None:
+        """The one enabled sleeve that owns the whole account (swing off), else None."""
+        if self.s.swing_enabled:
+            return None
+        ids = self.enabled_ids()
+        return ids[0] if len(ids) == 1 else None
+
+    def _once_per_day(self, key: str) -> bool:
+        day = now_et().date().isoformat()
+        if self.db.get_kv(key) == day:
+            return False
+        self.db.set_kv(key, day)
+        return True
+
     async def _tick(self) -> None:
         if not self.s.sleeves_enabled:
             return
@@ -77,8 +91,33 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
         self._check_kill_switch()
         self._check_settings_once()
         await self.sync_orders()
+        if not self.s.swing_enabled and len(self.enabled_ids()) != 1:
+            if self._once_per_day("sleeves_sole_warned"):
+                self.db.log("error", "SWING_ENABLED=false needs exactly one sleeve enabled; sleeves will not trade",
+                            alert=True)
+            return
+        # fail-closed live lock: a live account only trades sleeves when auto trading is allowed
+        locked = bool(self.s.is_live and not self.s.allow_live_auto)
+        if locked and self._once_per_day("sleeves_live_lock_warned"):
+            self.db.log("error", "LIVE sleeves are off: set ALLOW_LIVE_AUTO_TRADING=true to let strategies "
+                                 "trade on the live account", alert=True)
         snap = await self._snapshot()
+        sole = self.sole_sleeve()
+        if sole:
+            if snap.get("net_liq") is None or snap.get("cash") is None:
+                return
+            if not snap.get("stale"):           # a stale (last-good) balance must not overwrite the ledger
+                self.db.upsert_sleeve_state(sole, cash=round(float(snap["cash"]), 2))
+            if not self.db.get_kv(f"sleeve_sole_init:{sole}"):
+                nl0 = round(float(snap["net_liq"]), 2)
+                self.db.upsert_sleeve_state(sole, start_capital=nl0, peak_equity=nl0,
+                                            start_date=now_et().date().isoformat())
+                self.db.set_kv(f"sleeve_sole_init:{sole}", True)
         values = self._value(snap)
+        if sole and sole in values and snap.get("net_liq") is not None:
+            # the sole sleeve owns the account: its equity is the broker's net liq. NOTE a withdrawal
+            # therefore shows as a drawdown; run the rebase after withdrawing cash.
+            values[sole]["equity"] = round(float(snap["net_liq"]), 2)
         self.last_values = values
         short = self.capital_shortfall(snap.get("net_liq"))
         if short:
@@ -87,7 +126,7 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
             if self.db.get_kv("sleeves_capital_warned") != day:
                 self.db.set_kv("sleeves_capital_warned", day)
                 self.db.log("error", short, alert=True)
-            if (self._trading_window() and "putwrite" in self.enabled_ids()
+            if (not locked and self._trading_window() and "putwrite" in self.enabled_ids()
                     and not self.db.sleeve_orders("putwrite", 20, OPEN_STATUSES)):
                 try:        # exits (expiry settlement, ITM buy-back) must still run; only opening is skipped
                     await self._putwrite_step(values, snap, exits_only=True)
@@ -96,7 +135,7 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
             return
         sw = (values.get("swing") or {}).get("equity")
         nl = snap.get("net_liq")
-        raw_over = sw is not None and sw < -1000
+        raw_over = sw is not None and sw < -1000 and not sole
         self._over_ticks = self._over_ticks + 1 if raw_over else 0
         over = raw_over and self._over_ticks >= 2       # two consecutive ticks before holding
         if over:
@@ -123,7 +162,7 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
             self._record(values, snap)
             await self._drawdown_checks(values)
         self._drift_checks()
-        if not self._trading_window():
+        if locked or not self._trading_window():
             return
         for sid in self.enabled_ids():
             if self.db.sleeve_orders(sid, 20, OPEN_STATUSES):
@@ -189,7 +228,7 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
             self.db.set_kv("sleeves_drift_day", today)
             last = self.db.get_kv("sleeves_drift_last") or {}
             series = self.db.sleeve_equity_series(3650)
-            ids = ["swing", *self.enabled_ids()]
+            ids = [*(["swing"] if self.s.swing_enabled else []), *self.enabled_ids()]
             for sid in ids:
                 pts = [(r["day"], r[sid]) for r in series if r.get(sid) is not None]
                 band = analytics.band_for(sid, pts)
@@ -211,7 +250,7 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
 
     def capital_shortfall(self, net_liq: float | None) -> str | None:
         """A message when net liq cannot cover every enabled sleeve plus a full swing sleeve."""
-        if net_liq is None:
+        if net_liq is None or self.sole_sleeve():
             return None
         need = float(self.s.sleeve_start_capital) * (len(self.enabled_ids()) + 1)
         if net_liq + 1e-6 < need * 0.95:
@@ -232,7 +271,8 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
         today = now_et().date().isoformat()
         cap = float(self.s.sleeve_start_capital)
         states = self.db.sleeve_states()
-        for sid in registry.NON_SWING:
+        ids = self.enabled_ids() if not self.s.swing_enabled else registry.NON_SWING
+        for sid in ids:
             if sid not in states:
                 self.db.upsert_sleeve_state(sid, cash=cap, start_capital=cap, start_date=today,
                                             peak_equity=cap, paused=False)
@@ -291,6 +331,7 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
             if nl is None:
                 raise ValueError("net liquidation is not available from the broker")
             values = self._value(snap)
+            sole = self.sole_sleeve()
             plan: dict[str, dict] = {}
             for sid, st in self.db.sleeve_states().items():
                 if sid == "swing":
@@ -298,12 +339,16 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
                 collateral = sum(abs(float(h["qty"])) * (parse_occ(h["symbol"]) or {}).get("strike", 0.0) * 100
                                  for h in self.db.sleeve_holdings(sid) if h["kind"] == "option" and float(h["qty"]) < 0)
                 new_cash = round(collateral, 2)
+                if sid == sole:
+                    if snap.get("cash") is None:
+                        raise ValueError("broker cash is not available")
+                    new_cash = round(float(snap["cash"]), 2)
                 cash = float(st.get("cash") or 0.0)
                 inv = float((values.get(sid) or {}).get("invested") or 0.0)
                 plan[sid] = {"cash_before": round(cash, 2), "cash_after": new_cash,
                              "delta": round(new_cash - cash, 2), "equity_after": round(new_cash + inv, 2)}
             swing_after = round(nl - sum(p["equity_after"] for p in plan.values()), 2)
-            if swing_after < 0:
+            if swing_after < -(max(5.0, 0.01 * nl) if sole else 0.0):
                 raise ValueError(f"holdings exceed net liquidation (swing would be ${swing_after:,.2f})")
             est = self._withdrawal_estimate(cut_day)
             result = {"cut_day": cut_day, "net_liq": nl, "sleeves": plan, "swing_after": swing_after,
@@ -372,6 +417,8 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
         meta["passes"] = 0
         self.db.upsert_sleeve_state(sid, last_rebalance=None, meta=meta)
         self._retry_after.pop(sid, None)
+        self.db.set_kv(f"sleeve_whole_only:{sid}", None)
+        self.db.set_kv(f"sleeve_live_alert:{sid}", None)    # a new live alert for this manual rebalance
         self._last_tick = 0.0
         return "queued: the next minute's tick rebalances it (CORE session, after the start time)"
 
@@ -510,5 +557,5 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
         last = prev[-1]
         nl = float(last["net_liq"])
         return {"day": last["day"], "baseline": True, **others,
-                "swing": round(nl - sum(others.values()), 2), "total": round(nl, 2),
-                "spy": float(last["spy_close"])}
+                **({"swing": round(nl - sum(others.values()), 2)} if self.s.swing_enabled else {}),
+                "total": round(nl, 2), "spy": float(last["spy_close"])}
