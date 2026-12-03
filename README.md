@@ -8,10 +8,17 @@ You can approve each trade by hand (`TRADING_MODE=approve`, the default) or let 
 its own (`TRADING_MODE=auto`). It runs against a mock broker, the Webull paper account (UAT)
 or a live account.
 
+Two copies run on the server: the **paper bot** (all strategies, Webull UAT) and a light
+**live bot** that runs only the Momentum strategy on a real account with fractional shares
+(see [Live trading](#live-trading-momentum-only)).
+
 ## Strategies
 
-With `SLEEVES_ENABLED=true` one broker account runs four strategies ("sleeves"), each with
-`SLEEVE_START_CAPITAL` (500k) of its own. Contract: `docs/SLEEVES_ARCHITECTURE.md`.
+With `SLEEVES_ENABLED=true` one broker account runs four strategies ("sleeves"). Each starts
+with `SLEEVE_START_CAPITAL` (500k); swing gets whatever the account has left. Each sleeve's
+target is an equal share of net liquidation (net liq / (enabled sleeves + swing)); sleeves
+above target release cash at their next rebalance or put roll, so the split evens out
+gradually. Contract: `docs/SLEEVES_ARCHITECTURE.md`.
 
 | Sleeve | Rule | Rebalance |
 |---|---|---|
@@ -21,6 +28,14 @@ With `SLEEVES_ENABLED=true` one broker account runs four strategies ("sleeves"),
 | VAA | Keller VAA-G12: offensive ETFs, or bonds when momentum turns bad | Monthly |
 
 A sleeve pauses at `SLEEVE_PAUSE_DD_PCT` drawdown (-25%). The kill switch freezes all sleeves.
+Swing and option entries are sized to the broker's fresh buying power minus the cash the other
+sleeves hold, and sleeve buys shrink to fit buying power. A buying-power or option-level
+rejection pauses entries without counting toward the kill switch.
+
+**Deposits and withdrawals.** After money leaves the account (for example a broker reset), run
+`POST /api/sleeves/rebase` (dry run by default; `apply` and `confirm: "REBASE"` to write). It
+books the cut as a withdrawal, restates the sleeves' history from the cut day, and charts start
+at the new era with a Withdrawal marker.
 
 **Shadows** (`SHADOWS_ENABLED`) are virtual-money strategies that trade on paper inside the app
 only, to compare ideas before risking capital: `mom_skip1w`, `overnight_mom`, `vaa_g4`,
@@ -73,19 +88,61 @@ Needs Python 3.10 to 3.12 (the Webull package supports nothing newer) and Node.j
 ## Webull setup
 
 1. **OpenAPI access.** Apply at https://developer.webull.com/apis/home (review takes time).
-   Create an app to get an App Key and App Secret. Subscribe to market data (else quotes fail with 401/403). Log in to the Webull mobile app with the same account and register the
-   device, or auth fails with "Device Not Registered".
+   Create an app to get an App Key and App Secret. Log in to the Webull mobile app with the same
+   account and register the device, or auth fails with "Device Not Registered".
+   **Quotes on a live account need a separate paid OpenAPI market-data subscription** (app
+   subscriptions don't count); without it quote calls return 403 `MARKET_DATA_NOT_SUBSCRIBED`.
+   Trading, positions and balances work without it. The app then pauses Webull quote calls for
+   10 minutes and logs it once; the strategies can price from Yahoo instead
+   (`SLEEVE_PRICE_FALLBACK_YAHOO=true`). Set `WEBULL_REGION_ID` to the account's region
+   (`us`, `sg`, ...; a Singapore key starts with `sg.`).
 2. **Paper trading (UAT).** In `.env`: `BROKER_MODE=webull`, `WEBULL_ENVIRONMENT=uat`,
    `WEBULL_APP_KEY`, `WEBULL_APP_SECRET`. Run `Auth_Trader.bat` (or `./auth.sh`, or
    `python scripts/trader.py auth`) and approve the request in the Webull app. The token lasts
    about 15 days and renews while in use; the app alerts you before it expires.
 3. **Going live.** Set `WEBULL_ENVIRONMENT=prod`, run auth again, start with small limits
    (`MAX_ORDER_USD`). The badge turns red. Auto mode on prod is refused unless
-   `ALLOW_LIVE_AUTO_TRADING=true`.
+   `ALLOW_LIVE_AUTO_TRADING=true`; the same flag must be true before any strategy (sleeve)
+   places an order on a live account. The current live setup is described below.
+
+## Live trading (Momentum only)
+
+A second, light instance trades real money: folder `~/trader-live`, service `ai-trader-live`,
+port 8001, dashboard https://trader.tailfb89fa.ts.net:8443 (Tailscale only; the paper bot stays
+on the plain address). Full runbook: `deploy/oracle/README.md` → "Live instance"; settings
+template `deploy/oracle/live.env.example`.
+
+- **One strategy.** `SWING_ENABLED=false` and Momentum is the only sleeve, so it owns the
+  account's USD cash and its own shares. Swing cannot start (scheduler, Run, approvals and option
+  entries are refused). No ML, news, research workers, shadows or fast loop.
+- **Fractional shares** (`SLEEVE_FRACTIONAL=true`): about 1/10 of the account per stock. Each buy
+  is split into whole shares plus a fractional remainder sent as a dollar-amount MARKET order
+  (Webull's API rules: fractional orders are market only, at most 1 share and at least $5; the
+  remainder is kept below 97% of one share). Sells split the same way. A stock Webull refuses
+  for fractional trading falls back to whole shares.
+- **Prices from Yahoo** (today's price during the session, never yesterday's close), cached
+  briefly and refreshed on every rebalance attempt. Fills happen at Webull's own market price.
+- **Multi-currency accounts** (Webull SG): the bot reads the USD section of the balance only.
+  If there is no USD section it stops trading instead of using another currency.
+- **Your own positions are left alone.** With swing off, nothing adopts, exits, stops, cancels or
+  flattens positions or orders the bot did not create (for example an option bought in the
+  Webull app), and they are not counted in the strategy. Flatten and the kill switch only cancel
+  the bot's own orders; sell in the Webull app for an emergency exit. Personal USD cash moves
+  (a fill on your own order, a currency conversion) are booked as external flows with an alert,
+  not as strategy profit or loss.
+- **Turning it on.** First run `scripts/live_fractional_check.py` (dry run by default; `--send`
+  places a real $1-20 buy and sell during regular hours after typed confirmations, and prints
+  the settings to use). Then set `SLEEVE_FRACTIONAL=true` **before** `ALLOW_LIVE_AUTO_TRADING=true`
+  and restart; with fractional off most stocks above ~$100 get 0 shares and the month closes
+  with the cash idle (press **Rebalance now** after switching if that happened).
+- **Alerts** go to a separate ntfy topic and every title starts with "LIVE". A Singapore balance
+  has no Day P&L, so `KILL_DAILY_LOSS_USD` cannot fire there; the drawdown kill and the
+  strategy pause still work.
 
 ## Running it
 
-Run the bot in one place only. Two bots on one account would double every order.
+Run the bot in one place only. Two bots on one account would double every order. (The paper
+and live instances on the server use different Webull accounts.)
 
 ### (a) Hosted on a Linux server (current setup)
 
@@ -106,7 +163,11 @@ Full guide: `deploy/oracle/README.md` (Oracle Cloud, Ubuntu).
 - On the server (`cd ~/trader`): `./auth.sh` to log in to Webull, then
   `systemctl --user start ai-trader`.
 
-| Task | Command (on the server) |
+- Live instance updates: `push_to_server.ps1 ... -CodeOnly -RemoteDir trader-live -Service ai-trader-live`
+  (a non-default folder only accepts `-CodeOnly`, so this PC's `.env`, data and login are never
+  copied there). First-time setup: `SERVICE_NAME=ai-trader-live WITH_ML=0 bash deploy/oracle/server_setup.sh`.
+
+| Task | Command (on the server; use `ai-trader-live` / `~/trader-live` for the live bot) |
 |---|---|
 | Status | `systemctl --user status ai-trader` |
 | Follow the service log | `journalctl --user -u ai-trader -f` |
@@ -151,7 +212,8 @@ the check). To run on the PC, stop the server bot first, then delete the file.
 | Webull MCP guards | The MCP server enforces `WEBULL_SYMBOL_WHITELIST`, `WEBULL_MAX_ORDER_NOTIONAL_USD`, `WEBULL_MAX_ORDER_QUANTITY`; market calendar in `app/market.py` (`MARKET_CLOSED_DATES`) |
 | Order guard (`app/broker/guard.py`) | Caps on every opening order (`MAX_ORDER_USD`, `MAX_ORDER_QTY`, option contracts, whitelist); closing sells must be above 0 and no larger than the position. Exits are never capped by `MAX_ORDER_QTY`, so a large holding can always be closed. Bracket prices are checked before sending |
 | Broker calls | Every Webull call has a deadline (`BROKER_CALL_TIMEOUT_SECONDS`, 30). A timed-out order is never resent blindly: the app looks it up by its client order id first, so stops are not doubled |
-| Flatten | One flatten at a time; it cancels stops, re-reads open orders and sells only what is not already covered by a working sell. Outside CORE it prices from the live session quote |
+| Flatten | One flatten at a time; it cancels stops, re-reads open orders and sells only what is not already covered by a working sell. Outside CORE it prices from the live session quote. With `SWING_ENABLED=false` it sells nothing and cancels only the bot's own orders |
+| Live strategies | On a live account no sleeve order is sent unless `ALLOW_LIVE_AUTO_TRADING=true` (one error alert a day while it is off) |
 | Kill switch | Blocks new opening orders, stops the scheduler, dismisses pending proposals. Exits, stops and flatten still pass. Saved across restarts. Does not cancel orders already at Webull |
 | Automatic kill switch (`app/supervisor.py`) | Trips on drawdown, daily loss or repeated failures; only you can release it. `KILL_ACTION`: `pause`, `cancel_entries` or `flatten` |
 | Network | Binds to 127.0.0.1 and accepts loopback host names plus those in `TRUSTED_HOSTS` (`app/api/auth.py`). Every state-changing API call needs `X-Trader: 1` and the per-launch token in `X-Trader-Token` (file `data/api_token`). The token reaches the dashboard inside the served page; `/api/auth/token` only answers on localhost or with `TRADER_DEV_TOKEN_ENDPOINT=1`. Responses forbid framing. Behind `tailscale serve`, limit who can reach the machine with Tailscale access rules |
@@ -163,6 +225,10 @@ single-leg and multi-leg option orders (OCC symbols, `OPTIONS_ALLOWED_STRATEGIES
 `OPTIONS_MAX_CONTRACTS_PER_ORDER`, `OPTIONS_MAX_NOTIONAL_USD`, `OPTIONS_MIN_DTE`/`OPTIONS_MAX_DTE`,
 `OPTIONS_ALLOWED_UNDERLYINGS`, plus IV rank, delta, volume, open interest and bid-ask filters.
 Option proposals use the same approval, kill switch and live-trading rules as stocks.
+
+Where options are used today: the **Put-write** sleeve sells QQQ puts, and on the paper bot
+swing's call auto-entry is on but Webull's sandbox rejects those orders ("option strategy
+level"). Momentum and VAA hold shares/ETFs only. The live bot has options off.
 
 **Auto-entry** (`OPTIONS_AUTO_ENTRY=false` by default; needs `OPTIONS_ENABLED`). When the stock
 gate passes a long signal on an allowed underlying, the app also buys one long call
@@ -189,7 +255,8 @@ expiry, expiry close, and the underlying's stop or time stop (`OPTIONS_EXIT_UNDE
   and `CYCLE_MINUTES`; risk limits (`MAX_*`, `KILL_*`); exits (`SL_ATR_MULT`,
   `EXIT_MAX_HOLD_DAYS`); orders and sessions (`ENTRY_*`, `EXIT_*`, `OVERNIGHT_*`); gates
   (`ELIGIBILITY_*`, `CONSENSUS_*`); news and sentiment (`SENTIMENT_*`); `OPTIONS_*`; alerts
-  (`ALERT_*`); `TRUSTED_HOSTS`.
+  (`ALERT_*`); `TRUSTED_HOSTS`; strategies (`SLEEVE_*`, `SWING_ENABLED`, and for the live bot
+  `SLEEVE_FRACTIONAL*`, `SLEEVE_PRICE_FALLBACK_YAHOO`).
 
 ## Files
 
@@ -211,8 +278,9 @@ app/backtest/, strategy_lab/, ml_lab/, rotation_lab/   research code
 web/                    dashboard (Next.js, built to web/out)
 scripts/trader.py       launcher: run, setup, auth, stop, install, status
 scripts/                research and maintenance (experiments.py, gen_env_example.py, smoke_test.py ...)
+scripts/live_fractional_check.py   one-off live account check ($1-20 fractional buy + sell; dry run by default)
 scripts/archive/        one-off migrations and fixes that were already run; do not re-run
-deploy/oracle/          README.md, server_setup.sh, push_to_server.ps1, apply_sleeves_env.sh
+deploy/oracle/          README.md, server_setup.sh, push_to_server.ps1, apply_sleeves_env.sh, live.env.example
 Start_Trader.bat/.command, start.sh, stop.sh, auth.sh, setup.sh, install_autostart.sh   launchers
 strategy.md             your trading rules (the analyst reads it each run)
 docs/  data/  logs/  conf/   catalogs and notes; SQLite and experiments; logs; Webull token
@@ -260,5 +328,9 @@ promises otherwise.
 - **Dashboard returns "forbidden host":** add the host name to `TRUSTED_HOSTS`, or use the
   SSH tunnel and http://127.0.0.1:8000.
 - **Logs:** `logs/app.log`, `logs/mcp_server.log`; on the server also `journalctl --user -u ai-trader`.
+- **Live quotes fail with 403 `MARKET_DATA_NOT_SUBSCRIBED`:** expected without the OpenAPI data
+  subscription; use `SLEEVE_PRICE_FALLBACK_YAHOO=true`.
+- **Live check script says "not in the regular session":** `--send` only works 9:30-16:00 ET
+  (after 10:00 recommended); the dry run works any time.
 
 Not investment advice. You are responsible for every order this places.
