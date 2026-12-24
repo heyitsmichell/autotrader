@@ -352,3 +352,38 @@ async def test_s17_retry_and_unfilter_on_total_failure(test_settings, test_db, m
     al._recent["m2"] = 1.0
     r = await al.send("m2", "info")
     assert "m2" not in al._recent
+
+
+# ---- daily-loss kill: Webull's Day P&L checked against net liquidation
+@pytest.mark.parametrize("close,net,day,trips", [
+    (1_156_840.0, 1_137_648.0, -60_958.0, False),   # 2026-12-22 00:39 ET: false alarm
+    (1_120_876.0, 1_084_762.0, -67_501.0, False),   # 2026-12-10 16:16 ET: false alarm
+    (1_156_840.0, 1_090_000.0, -66_840.0, True),    # a real loss
+    (1_156_840.0, 1_160_000.0, -66_840.0, True),    # net up (deposit?): trust the broker
+    (None, 1_137_648.0, -60_958.0, True),           # nothing to compare with
+])
+def test_daily_loss_needs_net_liq_to_agree(test_settings, test_db, close, net, day, trips):
+    from datetime import timedelta
+    from app.market import is_trading_day
+    sup, _, _ = make(test_settings, test_db, kill_daily_loss_usd=60_000.0, kill_max_drawdown_pct=0.0)
+    test_db.set_kv("daily_loss_ack", None)
+    prev = now_et().date() - timedelta(days=1)
+    while not is_trading_day(prev):
+        prev -= timedelta(days=1)
+    if close:
+        test_db.upsert_benchmark_daily(prev.isoformat(), net_liq=close)
+    assert bool(sup._money_trigger({"net_liq": net, "day_pnl": day})) is trips
+
+
+def test_passed_token_date_warns_once_while_connected(test_settings, test_db, monkeypatch):
+    sup, _, br = make(test_settings, test_db, broker_mode="webull")
+    monkeypatch.setattr(supmod, "read_token_info", lambda _d: {
+        "status": "NORMAL", "expires_at": "2026-12-18T09:00+00:00", "days_left": -6.3, "estimated": False})
+    logs = []
+    monkeypatch.setattr(test_db, "log", lambda level, msg, **k: logs.append(msg))
+    assert sup.check_token(force=True)["in_use"] is True
+    sup.check_token(force=True)
+    assert len(logs) == 1 and "still accepts" in logs[0]
+    br.connected = False
+    sup.check_token(force=True)
+    assert "Run ./auth.sh" in logs[-1]

@@ -600,6 +600,17 @@ async def get_order_history(account_id: str, start_time: Optional[str] = None,
     return fmt_orders(state["orders"][-60:][::-1], "Order History")
 
 
+@mcp.tool(description="Get one order by client order id.", annotations=READ_ONLY)
+async def get_order_detail(account_id: str, client_order_id: str) -> str:
+    if err := check_account(account_id):
+        return err
+    state = load()
+    try_fill(state)
+    save(state)
+    return fmt_orders([o for o in state["orders"] if o["client_order_id"] == client_order_id],
+                      "Order Detail")
+
+
 @mcp.tool(description="Preview a stock order without submitting. "
                       "Returns estimated cost and fees. Supports fractional via entrust_type=AMOUNT.",
           annotations=READ_ONLY)

@@ -309,6 +309,12 @@ class MarketDataMixin(_Host):
     async def order_history_text(self) -> str:
         return await self.call("get_order_history", account_id=await self.account_id())
 
+    async def order_detail_text(self, client_order_id: str) -> str:
+        """One order by its client order id. Order history is paged by PLACE time (~20 orders),
+        so a stop placed days before it fills is no longer on the page order_history_text reads."""
+        return await self.call("get_order_detail", account_id=await self.account_id(),
+                               client_order_id=client_order_id)
+
 
 def subtract_reserved(raw: dict[str, float], provider) -> dict[str, float]:
     """``raw`` minus the sleeve-reserved shares from ``provider()``; symbols left at 0 drop out.

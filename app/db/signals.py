@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date, timedelta
 from typing import Any
 
 from .schema import _now
@@ -24,11 +25,37 @@ class SignalsRepo(BaseRepo):
         ns_where, ns_args = self._ns_where()
         return self._one(f"SELECT * FROM signals WHERE id=? AND {ns_where}", sid, *ns_args)
 
+    # The table grows by ~70k rows a day. A query that walks all of it holds the DB lock and freezes
+    # the whole app for minutes, so these go straight to the wanted rows through ix_signals_symbol.
+    def _signal_symbols(self) -> list[str]:
+        """Every distinct symbol, one index seek each."""
+        return [r["s"] for r in self._rows(
+            "WITH RECURSIVE syms(s) AS (SELECT MIN(symbol) FROM signals UNION ALL "
+            "SELECT (SELECT MIN(symbol) FROM signals WHERE symbol > s) FROM syms WHERE s IS NOT NULL) "
+            "SELECT s FROM syms WHERE s IS NOT NULL")]
+
+    def _first_signal_id(self, op: str, ts: str) -> int:
+        """First id whose created_at is ``op`` (">" or ">=") ``ts``: binary search, since rows are
+        only ever appended. One past the last id when there is none."""
+        row = self._one("SELECT MIN(id) AS lo, MAX(id) AS hi FROM signals") or {}
+        if row.get("lo") is None:
+            return 0
+        lo, hi = row["lo"], row["hi"] + 1
+        while lo < hi:
+            mid = (lo + hi) // 2
+            at = self._one("SELECT id, created_at FROM signals WHERE id >= ? ORDER BY id LIMIT 1", mid)
+            if at["created_at"] > ts or (op == ">=" and at["created_at"] == ts):
+                hi = mid
+            else:
+                lo = at["id"] + 1
+        return lo
+
     def latest_signals(self) -> list[dict]:
+        """The newest signal of each symbol, by symbol."""
         ns_where, ns_args = self._ns_where()
-        return self._rows(
-            f"SELECT * FROM signals WHERE id IN (SELECT MAX(id) FROM signals WHERE {ns_where} GROUP BY symbol) AND {ns_where} "
-            "ORDER BY symbol", *ns_args, *ns_args)
+        rows = (self._one(f"SELECT * FROM signals WHERE symbol=? AND {ns_where} ORDER BY id DESC LIMIT 1",
+                          sym, *ns_args) for sym in self._signal_symbols())
+        return [r for r in rows if r]
 
     def signals(self, symbol: str, limit: int = 100) -> list[dict]:
         ns_where, ns_args = self._ns_where()
@@ -37,10 +64,23 @@ class SignalsRepo(BaseRepo):
     def signals_needing_outcomes(self, older_than: str, newer_than: str) -> list[dict]:
         """The last signal of each symbol per day (one row per symbol-day)."""
         ns_where, ns_args = self._ns_where()
-        return self._rows(
-            f"SELECT * FROM signals WHERE id IN (SELECT MAX(id) FROM signals "
-            f"WHERE created_at < ? AND created_at > ? AND {ns_where} GROUP BY symbol, substr(created_at, 1, 10)) "
-            f"AND ret_5d IS NULL AND {ns_where} ORDER BY id", older_than, newer_than, *ns_args, *ns_args)
+        first, end = self._first_signal_id(">", newer_than), self._first_signal_id(">=", older_than)
+        bounds = [first]
+        day, last = date.fromisoformat(newer_than[:10]), date.fromisoformat(older_than[:10])
+        while day < last:
+            day += timedelta(days=1)
+            bounds.append(min(end, max(first, self._first_signal_id(">=", day.isoformat()))))
+        bounds.append(end)
+        out = []
+        for lo, hi in zip(bounds, bounds[1:]):
+            if lo >= hi:
+                continue
+            for sym in self._signal_symbols():
+                r = self._one(f"SELECT * FROM signals WHERE symbol=? AND id>=? AND id<? AND {ns_where} "
+                              "ORDER BY id DESC LIMIT 1", sym, lo, hi, *ns_args)
+                if r and r["ret_5d"] is None:
+                    out.append(r)
+        return sorted(out, key=lambda r: r["id"])
 
     def update_signal(self, sid: int, **fields: Any) -> None:
         ns_where, ns_args = self._ns_where()
@@ -50,7 +90,7 @@ class SignalsRepo(BaseRepo):
 
     def evaluated_signals(self, limit: int = 1000) -> list[dict]:
         ns_where, ns_args = self._ns_where()
-        return self._rows(f"SELECT * FROM signals WHERE ret_5d IS NOT NULL AND {ns_where} ORDER BY id DESC LIMIT ?", *ns_args, limit)
+        return self._rows(f"SELECT * FROM signals INDEXED BY ix_signals_evaluated WHERE ret_5d IS NOT NULL AND {ns_where} ORDER BY id DESC LIMIT ?", *ns_args, limit)
 
     # -- news -----------------------------------------------------------------
     def upsert_news(self, item: dict) -> bool:

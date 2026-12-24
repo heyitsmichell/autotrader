@@ -118,8 +118,9 @@ template `deploy/oracle/live.env.example`.
 - **Fractional shares** (`SLEEVE_FRACTIONAL=true`): about 1/10 of the account per stock. Each buy
   is split into whole shares plus a fractional remainder sent as a dollar-amount MARKET order
   (Webull's API rules: fractional orders are market only, at most 1 share and at least $5; the
-  remainder is kept below 97% of one share). Sells split the same way. A stock Webull refuses
-  for fractional trading falls back to whole shares.
+  remainder is kept below 97% of one share). A remainder under $5 is skipped, so a cheap stock
+  may get whole shares only, a few dollars under target. Sells split the same way. A stock Webull
+  refuses for fractional trading falls back to whole shares.
 - **Prices from Yahoo** (today's price during the session, never yesterday's close), cached
   briefly and refreshed on every rebalance attempt. Fills happen at Webull's own market price.
 - **Multi-currency accounts** (Webull SG): the bot reads the USD section of the balance only.

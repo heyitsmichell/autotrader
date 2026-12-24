@@ -209,6 +209,9 @@ class FastLoop:
         pending_sells = {p["symbol"] for p in pending_all if p["side"] == "SELL"}
         now = time.time()
         cooling = {sym for sym, until in self._cooldown_until.items() if until > now}
+        refused = getattr(self.engine, "overnight_refused", None)
+        if refused is not None and order_session() == "NIGHT":
+            cooling |= {r["symbol"] for r in rows if refused(r["symbol"]) is True}
         sell_cooling = {sym for sym, until in self._sell_cooldown_until.items() if until > now}
 
         blocked = getattr(self.engine, "opening_block_reason", lambda _o: None)(False)

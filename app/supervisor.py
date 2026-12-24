@@ -39,7 +39,7 @@ from .db import DB
 from .engine import Engine
 from .learning import Learner
 from .logging_setup import trim_shared_logs
-from .market import ET, now_et, now_utc, session_close, start_of_today_et_utc
+from .market import ET, is_trading_day, now_et, now_utc, session_close, start_of_today_et_utc
 from .portfolio import Portfolio
 
 log = logging.getLogger(__name__)
@@ -365,6 +365,39 @@ class Supervisor:
         self.drawdown_pct = round((1 - net / peak) * 100, 2) if peak else None
         return peak
 
+    def _day_loss_contradicted(self, net: float | None, day: float) -> bool:
+        """True when net liquidation shows the broker's Day P&L is wrong.
+
+        Webull's Day P&L jumps after the close and at midnight ET (2026-12-10: -$67.5k reported,
+        -$36k real; 2026-12-22: -$61k reported, -$19k real), which tripped the kill switch twice.
+        The loss is dismissed only when net liquidation is down since the previous session's
+        close by less than the limit. With no close to compare, or net liquidation flat/up (a
+        deposit could hide a real loss), the reported figure stands and the kill trips."""
+        if net is None:
+            return False
+        try:
+            today = now_et().date()
+            prev = today - timedelta(days=1)
+            while not is_trading_day(prev):
+                prev -= timedelta(days=1)
+            row = next((r for r in self.db.benchmark_daily(prev.isoformat())
+                        if r.get("day") == prev.isoformat()), None)
+            base = float((row or {}).get("net_liq") or 0)
+        except Exception as exc:  # noqa: BLE001 - no cross-check: keep the kill active
+            log.warning("daily-loss cross-check unavailable: %s", exc)
+            return False
+        if base <= 0:
+            return False
+        change = net - base
+        if not -self.s.kill_daily_loss_usd < change < 0:
+            return False
+        if self.db.get_kv("day_pnl_mismatch_date") != today.isoformat():
+            self.db.set_kv("day_pnl_mismatch_date", today.isoformat())
+            self.db.log("warn", f"Webull reports day P&L ${day:,.2f}, but net liquidation is only "
+                                f"${change:,.2f} from the {prev} close; the daily-loss kill switch "
+                                "was not tripped", alert=True)
+        return True
+
     def _money_trigger(self, bal: dict) -> str | None:
         s = self.s
         net, day = bal.get("net_liq"), bal.get("day_pnl")
@@ -374,7 +407,8 @@ class Supervisor:
                 return (f"drawdown: net liquidation ${net:,.2f} is {self.drawdown_pct:.1f}% below "
                         f"its peak ${peak:,.2f} (limit {s.kill_max_drawdown_pct:g}%)")
         if s.kill_daily_loss_usd > 0 and day is not None and day <= -s.kill_daily_loss_usd:
-            if self.db.get_kv("daily_loss_ack") != now_et().date().isoformat():
+            if (self.db.get_kv("daily_loss_ack") != now_et().date().isoformat()
+                    and not self._day_loss_contradicted(net, day)):
                 return f"daily loss: day P&L ${day:,.2f} (limit -${s.kill_daily_loss_usd:,.2f})"
         return None
 
@@ -539,6 +573,16 @@ class Supervisor:
         elif info["status"] not in ("NORMAL", "unknown"):
             msg = (f"Webull login status is {info['status']}: run ./auth.sh (macOS/Linux) or .\\auth.ps1 (Windows) and approve it in "
                    "the Webull app.")
+        elif info["days_left"] is not None and info["days_left"] < 0 and self.broker.connected:
+            # Webull renews the login while it is used, but conf/token.txt is only rewritten at
+            # startup, so the saved date passes while everything works. Say so once per date.
+            info["in_use"] = True
+            if self.db.get_kv("token_date_passed") != info["expires_at"]:
+                self.db.set_kv("token_date_passed", info["expires_at"])
+                self.db.log("warn", f"The saved Webull login date ({info['expires_at'][:16]} UTC) has "
+                                    "passed, but Webull still accepts the login. The next restart may "
+                                    "ask you to approve a login in the Webull app.", alert=True)
+            return info
         elif info["days_left"] is not None and info["days_left"] <= self.s.token_warn_days:
             msg = (f"Webull login expires in {info['days_left']:.1f} day(s) "
                    f"({info['expires_at'][:16]} UTC). Run ./auth.sh (macOS/Linux) or .\\auth.ps1 (Windows) before then, or the app "

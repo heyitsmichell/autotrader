@@ -6,6 +6,7 @@ import AutopsyView from "./AutopsyView";
 import BannerRail from "./BannerRail";
 import CommandBar from "./CommandBar";
 import Today from "./Today";
+import Scorecard from "./scorecard/Scorecard";
 import Strategies from "./strategies/Strategies";
 import Risk from "./risk/Risk";
 import BacktestsHub from "./backtests/BacktestsHub";
@@ -210,6 +211,7 @@ export default function Dashboard() {
             />
           </Panel>}
 
+          {activeTab === "scorecard" && <Panel name="Is it working?"><Scorecard api={api}/></Panel>}
           {activeTab === "strategies" && <Panel name="Strategies"><Strategies api={api} status={status} onConfirm={setConfirm} onAction={perform}/></Panel>}
           {activeTab === "risk" && <Panel name="Risk"><Risk api={api}/></Panel>}
 

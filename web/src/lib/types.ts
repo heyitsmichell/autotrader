@@ -808,3 +808,17 @@ export interface RiskOptions {
     pnl: Record<string, number[][][]>; total: number[][][];
   };
 }
+
+/* ---- "Is it working?" tab ---- */
+export interface ScorecardStrategy {
+  id: string; name: string; color_slot: number;
+  verdict: "yes" | "no" | "below" | "unclear" | "early" | "none"; text: string;
+  days: number; min_days: number; ret: number | null; spy_ret: number | null; t: number | null;
+  low: number | null | undefined; high: number | null | undefined; range_status: string;
+  luck: number | null; luck_pass: boolean | null;
+}
+export interface MissedSummary { n: number; scored: number; avg_ret_5d: number | null; avg_vs_spy_5d: number | null }
+export interface ScorecardPayload {
+  as_of: string; trials: number; luck_needed: number; strategies: ScorecardStrategy[];
+  missed: MissedSummary & { days: number; bought: number; reasons: (MissedSummary & { reason: string })[] };
+}

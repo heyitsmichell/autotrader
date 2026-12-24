@@ -208,3 +208,29 @@ async def test_on_proposal_honest_buying_power_message(test_engine, mock_broker,
     r = await e._on_proposal(run, dict(symbol="AAPL", side="BUY", quantity=4, limit_price=px,
                                        confidence=0.5, rationale="t"))
     assert "no capacity" in r
+
+
+def test_expired_put_cash_is_reserved_again(test_engine):
+    """2026-12-18: the put expired Friday, was booked Monday, and swing spent its cash on Sunday."""
+    e, db = test_engine, test_engine.db
+    db.upsert_sleeve_state("putwrite", cash=464000)
+    db.set_sleeve_holding("putwrite", "QQQ261218P00580000", "option", -8, 1.0)
+    e.s = dataclasses.replace(e.s, sleeves_enabled=True)
+    for when, reserved in (("2026-12-18T15:59:00-05:00", 0.0), ("2026-12-18T16:00:00-05:00", 464000.0),
+                           ("2026-12-20T20:15:00-05:00", 464000.0)):
+        _at(when)
+        assert e._sleeve_reserved_cash() == pytest.approx(reserved), when
+
+
+def test_unsupported_overnight_ticker_does_not_block_the_session(test_engine):
+    from app.broker import BrokerError
+    e = test_engine
+    _at("2026-11-19T22:00:00-05:00")
+    e._order_failed(BrokerError("place_stock_order: Server error (HTTP 417): "
+                                "[OPENAPI_OVERNIGHT_CANT_SUPPORT_TICKER] This symbol is not available for "
+                                "overnight trading. Please update your Trading Hours"),
+                    "#1526 BUY 21 ENTG @ 158.19", "c1")
+    assert not e.order_send_blocked() and e.order_failures == 0
+    assert e.overnight_refused("ENTG") and not e.overnight_refused("AAPL")
+    _at("2026-12-31T22:00:00-05:00")
+    assert not e.overnight_refused("ENTG")

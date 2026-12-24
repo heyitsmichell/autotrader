@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
+from ..scorecard import build_scorecard
 from ..sleeves import analytics, registry
 from .deps import engine
 from .models import ToggleIn
@@ -62,6 +63,12 @@ async def sleeves_rebase(request: Request, body: RebaseIn):
         return await _manager(request).rebase_after_withdrawal(body.cut_day, body.apply, body.resume_swing)
     except ValueError as e:
         raise HTTPException(409, str(e)) from e
+
+
+@router.get("/api/scorecard")
+def scorecard(request: Request):
+    """Is it working? Each strategy vs its backtest, vs SPY and vs luck, plus trades that never happened."""
+    return build_scorecard(_manager(request).db)
 
 
 @router.get("/api/sleeves/{sleeve_id}/band")

@@ -146,6 +146,14 @@ class ProposalsRepo(BaseRepo):
         return self._rows(
             f"SELECT * FROM proposals WHERE ret_5d IS NOT NULL AND {ns_where} ORDER BY id DESC LIMIT ?", *ns_args, limit)
 
+    def buy_ideas_since(self, since: str) -> list[dict]:
+        """Stock BUY proposals with what was filled and the 5-day outcome (scorecard), oldest first."""
+        ns_where, ns_args = self._ns_where()
+        return self._rows(
+            "SELECT p.symbol, p.created_at, p.status, p.reason, p.ret_5d, p.spy_5d, t.quantity_filled "
+            f"FROM (SELECT * FROM proposals WHERE side='BUY' AND asset_class != 'option' AND created_at >= ? "
+            f"AND {ns_where}) p LEFT JOIN trade_ledger t ON t.proposal_id = p.id ORDER BY p.id", since, *ns_args)
+
     # -- engine support (additive) ------------------------------------------------------
     def open_proposals(self, symbol: str | None = None, side: str | None = None) -> list[dict]:
         """Rows that hold the partial unique index slot: status pending or submitting."""

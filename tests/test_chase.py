@@ -66,7 +66,7 @@ async def test_c1_confirmed_marker_resumes_but_expired_never(test_engine, mock_b
 
 @pytest.mark.asyncio
 async def test_c1_refuses_order_placed_before_todays_open(test_engine, mock_broker, monkeypatch):
-    pid, book = _chase_setup(test_engine, mock_broker, monkeypatch, age=30 * 86400)
+    pid, book = _chase_setup(test_engine, mock_broker, monkeypatch, age=3650 * 86400)   # ages count from the real date, the open from the frozen one
     assert await chase.EntryChaser(test_engine).run_once() == []
     mock_broker.cancel_order.assert_not_awaited()
     mock_broker.place_order.assert_not_awaited()

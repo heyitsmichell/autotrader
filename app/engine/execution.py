@@ -6,6 +6,7 @@ from ..broker.market_data import fresh_positions
 import asyncio
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timedelta
 
@@ -21,7 +22,7 @@ from ..order_style import (cancel_reply_confirmed, exit_should_be_market, market
                            market_rejection_is_definitive)
 from ..risk import reprice_violation
 from ..market import (market_is_open, market_is_open_extended, now_et, now_utc, order_session,
-                      session_phase)
+                      session_close, session_phase)
 from ..portfolio import ACTIVE, DONE_CANCELLED, parse_orders
 from ..portfolio_parsing import parse_balance
 from ..portfolio_parsing import _age as _row_age_seconds
@@ -32,6 +33,19 @@ from .util import (_coid, _is_option_symbol, _session_rejection,
 
 log = logging.getLogger("app.engine")
 OPTION_FEE = 0.65  # broker fee per option contract
+OVERNIGHT_REFUSED_DAYS = 30  # skip a symbol overnight this long after Webull refuses it there
+
+
+def _option_expired(occ: dict) -> bool:
+    """True once the contract's last session is over (its expiry-day close has passed)."""
+    now = now_et()
+    today, exp = now.date().isoformat(), str(occ.get("expiration") or "")
+    if not exp or exp > today:
+        return False
+    if exp < today:
+        return True
+    close = session_close(now.date())
+    return close is None or now.time() >= close
 
 
 from typing import TYPE_CHECKING
@@ -116,7 +130,10 @@ class ExecutionMixin(_Host):
                     q = float(h.get("qty") or 0)
                     if h.get("kind") == "option" and q < 0:
                         occ = parse_occ(h.get("symbol"))
-                        if occ:
+                        # An expired put no longer ties up cash at the broker, but the sleeve books
+                        # the expiry only at the next session: until then its cash is reserved
+                        # again, or swing would see (and spend) it as free buying power.
+                        if occ and not _option_expired(occ):
                             collateral += abs(q) * occ["strike"] * 100
                 open_buys = 0.0
                 for o in self.db.sleeve_orders(sid, 50, ("submitting", "working", "partial")):
@@ -442,6 +459,10 @@ class ExecutionMixin(_Host):
             self.db.log("warn", f"Order {what} not sent: no trading session is open "
                                 f"({phase}); the next session will be used.")
             return
+        if session == "NIGHT" and not sell and self.overnight_refused(sym):
+            self.db.update_proposal(pid, status="failed", decided_by=actor,
+                                    reason=f"Webull does not trade {sym} overnight. Order not sent.")
+            return
         if session == "NIGHT" and (not self.s.overnight_trading
                                    or sym not in self.s.overnight_symbols):
             self.db.update_proposal(
@@ -721,6 +742,15 @@ class ExecutionMixin(_Host):
             self.db.add_trade_entry(pid, p, sig)
 
     # -- order-failure accounting (S4/S16) ------------------------------------------
+    def overnight_refused(self, sym: str) -> bool:
+        """True when Webull refused ``sym`` for overnight trading in the last 30 days."""
+        day = (self.db.get_kv("overnight_refused") or {}).get(sym.upper())
+        try:
+            return bool(day) and (now_et().date() - datetime.fromisoformat(day).date()
+                                  ).days < OVERNIGHT_REFUSED_DAYS
+        except (TypeError, ValueError):
+            return False
+
     def order_send_blocked(self) -> bool:
         """True while a session rejection blocks new (opening) orders in the current session."""
         blocked = getattr(self, "_session_block", None)
@@ -762,6 +792,18 @@ class ExecutionMixin(_Host):
                                 "opening orders paused for today (not counted as a failure)",
                         alert=first)
             return
+        if kind == "session" and "CANT_SUPPORT_TICKER" in str(e).upper():
+            # Only this stock is refused overnight, not the session: skip it at night from now on
+            # and leave the other symbols alone.
+            m = re.search(r"\b(?:BUY|SELL) \S+ (\S+)", what)
+            if m:
+                refused = dict(self.db.get_kv("overnight_refused") or {})
+                refused[m.group(1).upper()] = now_et().date().isoformat()
+                self.db.set_kv("overnight_refused", refused)
+                self.db.log("warn", f"{what}: Webull does not trade {m.group(1)} overnight ({e}); "
+                                    f"overnight orders for it are skipped for {OVERNIGHT_REFUSED_DAYS} "
+                                    "days (not counted as a failure)")
+                return
         if kind == "session":
             self._session_block = (now_et().date().isoformat(), session_phase())
             self._session_block_why = "session"

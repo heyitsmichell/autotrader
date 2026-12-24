@@ -212,7 +212,7 @@ class Learner:
         # Stock-bar scoring only: an option's entry is its premium, so daily stock bars can't
         # score it (and Webull rejects OCC symbols for get_stock_bars). Options learn via options_ml.
         todo = [p for p in self.db.proposals_needing_outcomes(**window) if parse_occ(p["symbol"]) is None]
-        sig_todo = [s for s in self.db.signals_needing_outcomes(**window) if parse_occ(s["symbol"]) is None]
+        sig_todo = [s for s in await asyncio.to_thread(self.db.signals_needing_outcomes, **window) if parse_occ(s["symbol"]) is None]
         if not todo and not sig_todo:
             return 0
         bars: dict[str, list[dict]] = {}

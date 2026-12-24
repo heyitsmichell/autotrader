@@ -37,7 +37,8 @@ class _Eng:
 
 def _settings(test_settings):
     return dataclasses.replace(test_settings, profit_giveback_pct=20.0,
-                               profit_giveback_min_gain_pct=1.0, ml_enabled=False)
+                               profit_giveback_min_gain_pct=1.0, ml_enabled=False,
+                               exit_max_hold_days=0)   # the fixed trade dates age with the real date
 
 
 def _trade(t):

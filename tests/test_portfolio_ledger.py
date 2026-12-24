@@ -145,3 +145,91 @@ async def test_soft_stop_reusable_after_settle_and_core_restored(test_engine, te
     assert rl._soft_stop_reusable(t, {}) is True
     test_db.set_kv(f"soft_stop:{t['id']}", {"coid": "c"})    # unsettled: still blocks
     assert rl._soft_stop_reusable(t, {}) is False
+
+
+# --- exits that are off the order-history page (2026-12: AAPL, SNPS, XLV, XLF) ----------------
+def _detail(coid, status, price, filled_at, sym="ADI", inst="EQUITY"):
+    return (f"=== Order Detail ===\nClient Order ID:  {coid}\nCombo Type:       NORMAL\n\n  [Order Details]\n"
+            f"    Client Order ID:    {coid}\n    Symbol:             {sym}\n    Side:               SELL\n"
+            f"    Status:             {status}\n    Instrument Type:    {inst}\n    Total Quantity:     1\n"
+            f"    Filled Quantity:    1\n    Filled Price:       {price}\n    Filled Time:        {filled_at}\n")
+
+
+class _Paged(_B):
+    def __init__(self, details, hist=""):
+        super().__init__(hist)
+        self.details, self.lookups, self.cancelled = details, [], []
+
+    async def order_detail_text(self, coid):
+        self.lookups.append(coid)
+        d = self.details.get(coid, "No data available.")
+        if isinstance(d, Exception):
+            raise d
+        return d
+
+    async def cancel_order(self, coid):
+        self.cancelled.append(coid)
+        return "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own", [True, False])          # re-placed stops carry no proposal id
+async def test_stop_filled_off_the_history_page_is_booked(test_settings, test_db, own):
+    pid = _mk_trade(test_db, "e1", 442.06, "2026-11-24T15:11:35Z")
+    test_db.add_protective(pid if own else None, "ADI", "sl", "s1", 1, 418.25, "active", "own stop")
+    b = _Paged({"s1": _detail("s1", "FILLED", 418.18, "2026-11-30T14:30:15Z")})
+    pf = Portfolio(test_settings, test_db, b)
+    assert await pf.reconcile(min_age_seconds=0) == 1
+    assert b.cancelled == []                             # it filled; nothing to cancel
+    assert test_db.protective("ADI", open_only=False)[0]["status"] == "filled"
+    assert await pf.track_trade_fills() == 1
+    t = test_db.get_trade(pid)
+    assert (t["exit_fill_price"], t["exit_reason"], t["status"]) == (418.18, "stop", "closed")
+    assert b.lookups == ["s1"]                           # a finished order is asked for once
+
+
+@pytest.mark.asyncio
+async def test_row_already_marked_cancelled_is_repaired(test_settings, test_db):
+    pid = _mk_trade(test_db, "e1", 351.17, "2026-11-24T01:00:16Z")
+    test_db.add_protective(None, "ADI", "sl", "s1", 1, 335.78, "cancelled", "position closed; nothing to protect")
+    pf = Portfolio(test_settings, test_db, _Paged({"s1": _detail("s1", "FILLED", 335.74, "2026-12-14T16:29:51Z")}))
+    assert await pf.track_trade_fills() == 1
+    assert test_db.get_trade(pid)["exit_fill_price"] == 335.74
+
+
+@pytest.mark.asyncio
+async def test_orphan_stop_still_cancelled_when_not_filled(test_settings, test_db):
+    test_db.add_protective(None, "ADI", "sl", "s1", 1, 300.0, "active", "")
+    b = _Paged({"s1": _detail("s1", "SUBMITTED", "N/A", "N/A")})
+    await Portfolio(test_settings, test_db, b).reconcile(min_age_seconds=0)
+    assert b.cancelled == ["s1"]
+
+
+@pytest.mark.asyncio
+async def test_no_reply_to_lookup_changes_nothing(test_settings, test_db):
+    pid = _mk_trade(test_db, "e1", 351.17, "2026-11-24T01:00:16Z")
+    test_db.add_protective(pid, "ADI", "sl", "s1", 1, 335.78, "active", "")
+    b = _Paged({"s1": BrokerError("timed out", transport=True)},
+               hist=_order("m1", "SELL", "FILLED", 1.0, "2026-11-25T15:00:00Z"))
+    pf = Portfolio(test_settings, test_db, b)
+    await pf.reconcile(min_age_seconds=0)
+    assert b.cancelled == [] and await pf.track_trade_fills() == 0
+    assert test_db.get_trade(pid)["status"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_option_sale_never_closes_the_stock_trade(test_settings, test_db):
+    pid = _mk_trade(test_db, "e1", 55.38, "2026-11-24T15:55:12Z")
+    pf = Portfolio(test_settings, test_db, _Paged({}, hist=_detail(
+        "o1", "FILLED", 0.51, "2026-11-24T16:52:01Z", inst="OPTION")))
+    assert await pf.track_trade_fills() == 0
+    assert test_db.get_trade(pid)["status"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_mock_server_order_detail(mock_broker):
+    from app.portfolio import parse_orders
+    await mock_broker.place_stop("AAPL", 1, 1.0, "detail-1")
+    o = parse_orders(await mock_broker.order_detail_text("detail-1"))
+    assert [x["client_order_id"] for x in o] == ["detail-1"]
+    assert parse_orders(await mock_broker.order_detail_text("nope")) == []

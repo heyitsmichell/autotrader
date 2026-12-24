@@ -23,6 +23,8 @@ from .autopsy import run_autopsy, format_autopsy_for_llm
 
 log = logging.getLogger(__name__)
 
+ORDER_LOOKUP_RETRY_SECONDS = 600.0   # an unfinished/unknown order is looked up again after this
+
 from .portfolio_parsing import (  # noqa: F401  (re-exported: public + test-imported names)
     ACTIVE, BALANCE_FIELDS, DONE_CANCELLED, EXIT_RETRY_SECONDS, REANCHOR_RETRY_SECONDS,
     STALE_UNKNOWN_SECONDS, UNCONFIRMED_CANCEL, _NUMERIC, _ORDER_KEYS, _age, _option_rows,
@@ -110,6 +112,45 @@ class Portfolio(MaeMfeMixin):
                    parse_orders(await self.broker.order_history_text())}
         return open_orders, history
 
+    async def _lookup_order(self, coid: str | None) -> dict | None:
+        """One order straight from the broker, for orders that are off the history page. None when
+        it is unknown or the lookup fails. Finished orders are remembered; others are asked for
+        again at most every ORDER_LOOKUP_RETRY_SECONDS."""
+        fn = getattr(self.broker, "order_detail_text", None)
+        if not coid or fn is None:
+            return None
+        memo = self.__dict__.setdefault("_order_lookups", {})
+        hit = memo.get(coid)
+        if hit and (hit[1] is not None or time.monotonic() - hit[0] < ORDER_LOOKUP_RETRY_SECONDS):
+            return hit[1]
+        try:
+            found = next((o for o in parse_orders(await fn(coid))
+                          if o.get("client_order_id") == coid and o.get("status")), None)
+        except BrokerError as e:
+            log.debug("order lookup %s failed: %s", coid, e)
+            if e.transport:
+                raise
+            found = None
+        done = found is not None and (found["status"].upper() == "FILLED"
+                                      or found["status"].upper() in DONE_CANCELLED)
+        memo[coid] = (time.monotonic(), found if done else None)
+        return found
+
+    async def _add_paged_out_exits(self, trade: dict, orders: dict) -> None:
+        """Add to ``orders`` this trade's stop/target orders that the history page no longer shows."""
+        since = self._ts(trade.get("created_at"))
+        for r in self.db.protective(trade["symbol"], open_only=False):
+            coid = r.get("client_order_id")
+            if (not coid or coid in orders or r["kind"] not in ("sl", "tp")
+                    or r.get("proposal_id") not in (None, trade["proposal_id"])):
+                continue
+            made = self._ts(r.get("created_at"))
+            if since and made and made < since:
+                continue
+            o = await self._lookup_order(coid)
+            if o is not None:
+                orders[coid] = o
+
     def _sync(self, open_orders: dict, history: dict) -> int:
         """waiting -> active -> filled / cancelled, as the broker reports it."""
         changed = 0
@@ -183,12 +224,23 @@ class Portfolio(MaeMfeMixin):
         for p in armed:
             if held.get(p["symbol"], 0) > 0 or _age(p) < min_age:
                 continue
+            kind = "stop" if p["kind"] == "sl" else "target"
+            try:        # the usual reason the position is gone: this very order filled
+                o = await self._lookup_order(p["client_order_id"])
+            except BrokerError:
+                continue   # no reply: try again next round
+            if o is not None and o["status"].upper() == "FILLED":
+                self.db.set_protective(p["id"], "filled")
+                self.db.log("warn" if p["kind"] == "sl" else "info",
+                            f"{'Stop loss' if p['kind'] == 'sl' else 'Take profit'} filled at Webull: "
+                            f"SELL {p['quantity']:g} {p['symbol']} @ {o.get('filled_price') or p['price']}")
+                n += 1
+                continue
             try:
                 await self.broker.cancel_order(p["client_order_id"])
             except BrokerError as e:
                 if e.transport:
                     continue   # try again next round
-            kind = "stop" if p["kind"] == "sl" else "target"
             self.db.set_protective(p["id"], "cancelled", "position closed; nothing to protect")
             self.db.log("warn", f"Cancelled the {p['symbol']} {kind}: the position is closed")
             n += 1
@@ -587,7 +639,8 @@ class Portfolio(MaeMfeMixin):
         by_coid = {r.get("client_order_id"): r for r in rows}
 
         def filled_sell(o: dict | None) -> bool:
-            return bool(o) and (o.get("side") or "").upper() == "SELL"                 and (o.get("status") or "").upper() == "FILLED"
+            return bool(o) and (o.get("side") or "").upper() == "SELL"                 and (o.get("status") or "").upper() == "FILLED" \
+                and (o.get("instrument_type") or "").upper() != "OPTION"   # its Symbol is the stock's
 
         def reason_of(r: dict | None) -> tuple[str | None, float | None]:
             if not r or str(r.get("note") or "").startswith("exit:"):
@@ -723,6 +776,10 @@ class Portfolio(MaeMfeMixin):
                 # Check if position is still held
                 held_qty = positions.get(trade["symbol"], 0.0)
                 if held_qty == 0:
+                    try:
+                        await self._add_paged_out_exits(trade, orders)
+                    except BrokerError:
+                        continue   # no reply: a wrong exit must not be booked; next round retries
                     # Position closed: find the order that closed THIS trade (not just any
                     # filled SELL in the symbol: an earlier trade's exit is also in history).
                     for o, exit_reason, exit_ref_price in [self._find_exit_order(trade, orders)]:

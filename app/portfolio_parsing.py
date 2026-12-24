@@ -186,6 +186,7 @@ _ORDER_KEYS = {
     "Time In Force": "tif", "Place Time": "placed_at", "Filled Time": "filled_at",
     "Average Fill Price": "avg_fill_price", "Commission": "commission",
     "Combo Type": "combo_type", "Client Order ID": "client_order_id",
+    "Instrument Type": "instrument_type",
 }
 _NUMERIC = {"quantity", "filled_qty", "limit_price", "stop_price", "filled_price", "avg_fill_price", "commission"}
 

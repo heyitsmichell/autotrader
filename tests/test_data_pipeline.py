@@ -3,13 +3,14 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import pytest
 from app.broker import BrokerError
+from app.market import now_et
 from types import SimpleNamespace
 import numpy as np
 from app.ml_data.schema import is_holdout, HOLDOUT_START
 
 def _bars(n=30, close=100.0, vol=1_000_000.0, today_vol=1000.0):
     """n completed daily bars ending yesterday, plus a tiny partial bar for today."""
-    day = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    day = now_et().astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     out = [{"time": day - timedelta(days=n - i), "open": close, "high": close, "low": close,
             "close": close, "volume": vol} for i in range(n)]
     out.append({"time": day, "open": close, "high": close, "low": close, "close": close,
