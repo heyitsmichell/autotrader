@@ -1,40 +1,44 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 import ApproveDrawer from "./ApproveDrawer";
-import AutopsyView from "./AutopsyView";
 import BannerRail from "./BannerRail";
 import CommandBar from "./CommandBar";
 import Today from "./Today";
-import Scorecard from "./scorecard/Scorecard";
-import Strategies from "./strategies/Strategies";
-import Risk from "./risk/Risk";
-import BacktestsHub from "./backtests/BacktestsHub";
 import ConfirmModal, { ConfirmProvider, type ConfirmRequest } from "./ConfirmModal";
 import DecisionModal from "./DecisionModal";
 import ErrorBoundary from "./ErrorBoundary";
 import HistoryTable from "./HistoryTable";
-import LearningView from "./LearningView";
 import MarketChart from "./MarketChart";
-import MLScorecard from "./MLScorecard";
-import OptionChain from "./OptionChain";
-import OptionsStatus from "./OptionsStatus";
 import ProposalQueue, { type ApproveRequest } from "./ProposalCard";
-import OptionsSettings from "./options/OptionsSettings";
-import SettingsPanel from "./SettingsPanel";
 import { AccountPanel, HealthPanel, OrdersPanel } from "./SidePanels";
 import SignalsTable from "./SignalsTable";
 import ResearchPicker from "./research/ResearchPicker";
 import TopBar from "./TopBar";
 import { useActions, useHashTab } from "@/lib/useActions";
-import StrategyPnl from "./results/StrategyPnl";
-import AllTrades from "./results/AllTrades";
-import TradeStats from "./results/TradeStats";
-import OptionsModel from "./results/OptionsModel";
-import TradeLedgerView from "./TradeLedgerView";
 import { useDashboardData } from "@/lib/useDashboardData";
 import type { Proposal, ProposalDetail } from "@/lib/types";
 import css from "./Dashboard.module.css";
+
+// Non-default tabs load on first open. Today and Research stay eager: the "chart-symbol" event needs a mounted chart.
+const loading = () => <div className="panel muted" style={{ minHeight: 240 }} role="status">Loading...</div>;
+const Scorecard = dynamic(() => import("./scorecard/Scorecard"), { loading });
+const Strategies = dynamic(() => import("./strategies/Strategies"), { loading });
+const Risk = dynamic(() => import("./risk/Risk"), { loading });
+const BacktestsHub = dynamic(() => import("./backtests/BacktestsHub"), { loading });
+const LearningView = dynamic(() => import("./LearningView"), { loading });
+const MLScorecard = dynamic(() => import("./MLScorecard"), { loading });
+const OptionChain = dynamic(() => import("./OptionChain"), { loading });
+const OptionsStatus = dynamic(() => import("./OptionsStatus"), { loading });
+const OptionsSettings = dynamic(() => import("./options/OptionsSettings"), { loading });
+const SettingsPanel = dynamic(() => import("./SettingsPanel"), { loading });
+const StrategyPnl = dynamic(() => import("./results/StrategyPnl"), { loading });
+const AllTrades = dynamic(() => import("./results/AllTrades"), { loading });
+const TradeStats = dynamic(() => import("./results/TradeStats"), { loading });
+const OptionsModel = dynamic(() => import("./results/OptionsModel"), { loading });
+const TradeLedgerView = dynamic(() => import("./TradeLedgerView"), { loading });
+const AutopsyView = dynamic(() => import("./AutopsyView"), { loading });
 
 const Panel = ({ name, children }: { name: string; children: ReactNode }) =>
   <ErrorBoundary name={name}>{children}</ErrorBoundary>;

@@ -70,7 +70,7 @@ export default function DecisionModal({ selected, detail, status, onClose }: {
           <div className={`${css["gate-record"]}`}>
             <h3 className={css["sec"]}>Consensus checks</h3>
             {(detail.signal?.consensus_checks || []).map(check => <div className={`${css["gate-record-row"]}`} key={check.name}>
-              <span className={`no-arrow ${check.ok ? "positive" : "negative"}`} aria-label={check.ok ? "pass" : "fail"}>{check.ok ? "✓" : "×"}</span>
+              <span className={`no-arrow ${check.ok ? "positive" : "negative"}`} role="img" aria-label={check.ok ? "pass" : "fail"}>{check.ok ? "✓" : "×"}</span>
               <span><b>{check.name}</b><small>{check.detail}</small></span>
             </div>)}
             {(detail.protective || []).length > 0 && <div className={`${css["modal-protection"]}`}>

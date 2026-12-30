@@ -73,11 +73,21 @@ export default function TopBar({ status, busy, tab, onTab, onMode, onFlatten, on
       </svg>
       <b className={css["wordmark"]}>Trader</b>
     </div>
-    <nav ref={tabsRef} className={css["tabs"]} role="tablist" aria-label="Views">
+    <nav ref={tabsRef} className={css["tabs"]} role="tablist" aria-label="Views" onKeyDown={e => {
+      const i = tabs.findIndex(([t]) => t === tab);
+      const n = tabs.length;
+      const next = e.key === "ArrowRight" ? (i + 1) % n : e.key === "ArrowLeft" ? (i - 1 + n) % n
+        : e.key === "Home" ? 0 : e.key === "End" ? n - 1 : -1;
+      if (next < 0) return;
+      e.preventDefault();
+      onTab(tabs[next][0]);
+      e.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')[next]?.focus();
+    }}>
       {tabs.map(([t, label]) => <button
         key={t}
         role="tab"
         aria-selected={tab === t}
+        tabIndex={tab === t || !tabs.some(([id]) => id === tab) ? 0 : -1}
         className={`${css["tab"]} ${tab === t ? css["on"] : ""}`}
         onClick={() => onTab(t)}
       ><span className={css["label"]}>{label}</span></button>)}

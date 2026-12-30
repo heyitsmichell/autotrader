@@ -58,10 +58,10 @@ export default function TradeLedgerView() {
             <table>
               <thead>
                 <tr>
-                  <th>Symbol</th><th>Side</th><th>Status</th>
-                  <th className="num">Entry</th><th className="num">Exit</th><th className="num">Qty</th>
-                  <th className="num">P&amp;L</th><th className="num">Return</th><th className="num">Hold</th>
-                  <th>Exit reason</th><th />
+                  <th scope="col">Symbol</th><th scope="col">Side</th><th scope="col">Status</th>
+                  <th scope="col" className="num">Entry</th><th scope="col" className="num">Exit</th><th scope="col" className="num">Qty</th>
+                  <th scope="col" className="num">P&amp;L</th><th scope="col" className="num">Return</th><th scope="col" className="num">Hold</th>
+                  <th scope="col">Exit reason</th><th scope="col" aria-label="Actions" />
                 </tr>
               </thead>
               <tbody>
@@ -77,7 +77,7 @@ export default function TradeLedgerView() {
                     <td className={`num mono ${pnlCls(t.realized_pnl_pct)}`}>{pct(t.realized_pnl_pct)}</td>
                     <td className="num mono">{t.hold_seconds != null ? (t.hold_seconds < 172800 ? `${num(Math.max(0, t.hold_seconds) / 3600, 1)} h` : `${num(t.hold_seconds / 86400, 1)} d`) : "—"}</td>
                     <td>{t.exit_reason || "—"}</td>
-                    <td><button className="button" onClick={(e) => { e.stopPropagation(); setSelectedTrade(t); }}>View</button></td>
+                    <td><button className="button" aria-label={`View ${t.symbol} trade #${t.id}`} onClick={(e) => { e.stopPropagation(); setSelectedTrade(t); }}>View</button></td>
                   </tr>
                 ))}
               </tbody>

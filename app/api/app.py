@@ -13,6 +13,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
 
 from ..alerts import Alerts
 from ..broker import Broker, BrokerError
@@ -220,6 +221,16 @@ def inject_token(page: str, token: str) -> str:
     return new if n else tag + page
 
 
+class SelectiveGZip(GZipMiddleware):
+    """GZip for everything except the event stream, which must never be buffered."""
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"].startswith("/api/stream"):
+            await self.app(scope, receive, send)
+        else:
+            await super().__call__(scope, receive, send)
+
+
 class TokenStaticFiles(StaticFiles):
     """StaticFiles that injects the API token into every served .html file."""
 
@@ -232,6 +243,9 @@ class TokenStaticFiles(StaticFiles):
             page = Path(fpath).read_text(encoding="utf-8")
             return HTMLResponse(inject_token(page, token), status_code=resp.status_code,
                                 headers={"Cache-Control": "no-store"})
+        # Next.js puts a content hash in every file name under _next/static/, so those never change.
+        if resp.status_code in (200, 304) and scope["path"].startswith("/_next/static/"):
+            resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return resp
 
 
@@ -243,6 +257,7 @@ def create_app(lifespan=lifespan, web_dir: Path | None = None, token: str | None
     except Exception:  # noqa: BLE001 - never let a settings problem widen access
         trusted = []
     install_auth(app, trusted)
+    app.add_middleware(SelectiveGZip, minimum_size=1000, compresslevel=5)  # 1 CPU: not level 9
     for r in (auth.router, status.router, portfolio.router, proposals.router, options.router,
               learning.router, ml.router, research.router, controls.router, chart.router,
               stream.router, experiments.router, sleeves.router, shadows.router, results.router,

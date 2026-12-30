@@ -27,14 +27,14 @@ export default function HistoryTable({ proposals, lastRun, onOpen }: {
     {!proposals.length ? <Empty>No proposals yet. The bot records one each time it wants to trade, whether or not it goes through.</Empty> :
       <div className="table-scroll">
         <table>
-          <thead><tr><th>Time</th><th>Trade</th><th>Status</th><th>Detail</th></tr></thead>
+          <thead><tr><th scope="col">Time</th><th scope="col">Trade</th><th scope="col">Status</th><th scope="col">Detail</th></tr></thead>
           <tbody>
             {proposals.map(p => {
               const state = classifyProposal(p);
               const tone = (TONE as Record<string, "gain" | "loss" | "warn">)[state.tone] || "neutral";
               return <tr key={p.id} className={css.clickable} onClick={() => onOpen(p)}>
                 <td className="mono">{dateTime(p.created_at)}</td>
-                <td className="mono">{p.side} {p.quantity} {p.symbol} @ {money(p.limit_price)}</td>
+                <td className="mono"><button type="button" className={css.open} onClick={e => { e.stopPropagation(); onOpen(p); }}>{p.side} {p.quantity} {p.symbol} @ {money(p.limit_price)}</button></td>
                 <td><Mark tone={tone} title={state.detail}>{state.label}</Mark></td>
                 <td className={css.detail}>{p.reason || p.rationale || p.broker_response || "—"}</td>
               </tr>;

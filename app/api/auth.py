@@ -82,6 +82,8 @@ def install_auth(app: FastAPI, trusted_hosts: list[str] | None = None) -> None:
         resp = await call_next(request)
         resp.headers["X-Frame-Options"] = "DENY"
         resp.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Referrer-Policy"] = "same-origin"
         return resp
 
 

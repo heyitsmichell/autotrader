@@ -7,3 +7,5 @@
 .muted { color: var(--ink-2); font-size: var(--fs-sm); }
 .pos { color: var(--gain); }
 .neg { color: var(--loss); }
+
+@media (max-width: 720px) { .sym { min-height: 44px; min-width: 44px; text-align: left; } }

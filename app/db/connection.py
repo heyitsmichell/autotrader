@@ -140,4 +140,5 @@ def connect(path: Path | str) -> LockedConnection:
     raw.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
     raw.execute("PRAGMA synchronous=NORMAL")
     raw.execute("PRAGMA foreign_keys=ON")
+    raw.execute("PRAGMA cache_size=-16000")   # 16 MB page cache (default is 2 MB)
     return LockedConnection(raw)

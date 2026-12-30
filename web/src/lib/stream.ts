@@ -32,6 +32,8 @@ export function useHubStream(handlers: HubHandlers, enabled = true): StreamState
     let source: EventSource | null = null;
     let last = 0;
     let closed = false;
+    let retry: number | undefined;
+    let delay = 2_000;
 
     const mark = (connected: boolean) => {
       setState(prev => (prev.connected === connected && prev.lastEventAt === (last || null)
@@ -40,10 +42,16 @@ export function useHubStream(handlers: HubHandlers, enabled = true): StreamState
 
     const open = () => {
       source = new EventSource("/api/stream");
-      source.onopen = () => { last = Date.now(); mark(true); };
+      source.onopen = () => { last = Date.now(); delay = 2_000; mark(true); };
       source.onerror = () => {
         // EventSource reconnects on its own; until it does, polling takes over.
         mark(false);
+        // A non-200 reply (e.g. 502 during a restart) closes it for good: reopen with backoff.
+        if (source?.readyState === EventSource.CLOSED && !closed) {
+          window.clearTimeout(retry);
+          retry = window.setTimeout(open, delay);
+          delay = Math.min(delay * 2, 30_000);
+        }
       };
       for (const type of EVENT_TYPES) {
         source.addEventListener(type, (ev: MessageEvent) => {
@@ -57,14 +65,19 @@ export function useHubStream(handlers: HubHandlers, enabled = true): StreamState
     };
     open();
 
-    const watchdog = window.setInterval(() => {
+    const check = () => {
       if (closed) return;
       if (!last || Date.now() - last > STALE_MS) mark(false);
-    }, 5_000);
+    };
+    const watchdog = window.setInterval(check, 5_000);
+    // Hidden tabs throttle timers, so re-check staleness as soon as the page is visible.
+    document.addEventListener("visibilitychange", check);
 
     return () => {
       closed = true;
       window.clearInterval(watchdog);
+      window.clearTimeout(retry);
+      document.removeEventListener("visibilitychange", check);
       source?.close();
     };
   }, [enabled]);

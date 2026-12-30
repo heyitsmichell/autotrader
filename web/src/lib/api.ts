@@ -74,6 +74,8 @@ async function send(path: string, method: string, body: unknown, token: string |
     headers,
     cache: "no-store",
     body: method === "GET" ? undefined : JSON.stringify(body ?? {}),
+    // A hung read would block polling while old data still looks current. Writes are never aborted.
+    signal: method === "GET" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(60_000) : undefined,
   });
 }
 

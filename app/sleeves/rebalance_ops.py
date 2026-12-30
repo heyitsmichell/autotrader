@@ -4,6 +4,24 @@ from __future__ import annotations
 from ._common import *  # noqa: F401,F403
 
 
+def distinct_chunks(pieces: list[int]) -> list[int]:
+    """Make every whole-share chunk of one split a different size: Webull refuses an equal order for the
+    same symbol and side as DUPLICATE_ORDER (HTTP 417).
+
+    The largest piece is the per-order cap (share and dollar caps already applied). The sum is unchanged
+    and more pieces are used only when needed. Returned unchanged when already distinct, or when no
+    distinct split exists (more than cap * (cap + 1) / 2 shares)."""
+    if len(set(pieces)) == len(pieces):
+        return pieces
+    total, cap, k = sum(pieces), max(pieces), len(pieces)
+    while k <= cap and k * cap - k * (k - 1) // 2 < total:
+        k += 1
+    if k > cap or k * (k + 1) // 2 > total:
+        return pieces
+    down, extra = divmod(k * cap - k * (k - 1) // 2 - total, k)
+    return [cap - i - down - (i >= k - extra) for i in range(k)]
+
+
 class RebalanceMixin:
     # ------------------------------------------------------------------ momentum / VAA
     def _due_month(self, sid: str) -> bool:
@@ -35,6 +53,15 @@ class RebalanceMixin:
                 self.db.log("warn", f"Sleeve {sid}: downloaded {got}/{len(syms)} symbols (<90%); "
                                     "targets not cached, retrying in 30 min")
                 return None
+            # a held stock that cannot be ranked would drop out of the targets and be sold: wait instead
+            held = {h["symbol"] for h in self.db.sleeve_holdings(sid) if h["kind"] == "stock" and h["qty"] > 0}
+            gaps = momentum.unranked(closes, [x for x in syms if data.to_broker(x) in held])
+            if gaps:
+                self._retry_after[sid] = time.monotonic() + 1800
+                self.db.log("warn", f"Sleeve {sid}: no usable price history for held {', '.join(gaps)}; "
+                                    "rebalance waits, retrying in 30 min",
+                            alert=self._once_per_day(f"sleeve_history_gap:{sid}"))
+                return None
             tg = momentum.targets(closes, n=int(self.s.sleeve_momentum_n))
         else:
             closes = await asyncio.to_thread(data.daily_closes, VAA_SYMBOLS)
@@ -53,6 +80,8 @@ class RebalanceMixin:
     async def _rebalance_step(self, sid: str, values: dict, snap: dict) -> None:
         st = self.db.sleeve_state(sid) or {}
         if st.get("paused") or not self._due_month(sid) or self.eng.kill_switch:
+            return
+        if time.monotonic() < self._sell_retry_after.get(sid, 0):
             return
         holdings = {h["symbol"]: float(h["qty"]) for h in self.db.sleeve_holdings(sid) if h["kind"] == "stock"}
         if not holdings and (values.get(sid, {}).get("equity") or self._cash(sid)) < self.s.sleeve_min_trade_usd:
@@ -106,15 +135,24 @@ class RebalanceMixin:
             return
         sells = [t for t in trades if t[1] == "SELL"]
         if sells:                               # sells first; buys in a later pass, from the cash raised
-            meta["passes"] = meta.get("passes", 0) + 1
-            self.db.upsert_sleeve_state(sid, meta=meta)
             sent = 0
             for sym, side, qty in sells:
+                qty = self._sellable(sid, sym, qty, snap)
+                if qty <= 0:
+                    continue
                 sent += await self._send_chunks(sid, sym, side, qty, prices[sym], "rebalance",
                                                 full_exit=sym not in tg)
             if sent:
+                meta["passes"] = meta.get("passes", 0) + 1
+                self.db.upsert_sleeve_state(sid, meta=meta)
                 self._live_rebalance_alert(sid, trades, prices)
-            if sent or not frac:
+                return
+            # nothing went out: not a pass (12 refusals in a row must not close the month), but slow down
+            self._sell_retry_after[sid] = time.monotonic() + UNSENT_RETRY_SECONDS
+            if self._once_per_day(f"sleeve_sells_unsent:{sid}"):
+                self.db.log("warn", f"Sleeve {sid}: none of the {len(sells)} rebalance sell(s) went out; "
+                                    "retrying every 10 min", alert=True)
+            if not frac:
                 return
             # fractional: nothing sellable went out (caps too small); do not block the buys forever
             trades = [t for t in trades if t[1] == "BUY"]
@@ -135,6 +173,8 @@ class RebalanceMixin:
                 self._warn_once(sid, f"Sleeve {sid}: buys waiting for buying power (${budget:,.2f} available, "
                                      f"${need:,.2f} needed)")
                 return
+            if sells:
+                return                          # no cash because the sells did not go out: not a pass
             # the shortfall is the sleeve's own cash: nothing more can be bought, so the pass counts
             meta["passes"] = meta.get("passes", 0) + 1
             self.db.upsert_sleeve_state(sid, meta=meta)
@@ -161,10 +201,23 @@ class RebalanceMixin:
                 self._warn_once(sid, f"Sleeve {sid}: waiting for buying power (${bp:,.2f} available, "
                                      f"sleeve cash ${cash:,.2f})")
                 return                          # nothing sent: this is not a pass
+            if sells and not placed:
+                return                          # the sells did not go out and no buy did either
             meta["passes"] = meta.get("passes", 0) + 1
             self.db.upsert_sleeve_state(sid, meta=meta)
         if placed:
             self._live_rebalance_alert(sid, [(s, sd, q * scale) for s, sd, q in trades], prices)
+
+    def _sellable(self, sid: str, sym: str, qty: float, snap: dict) -> float:
+        """``qty`` capped at the shares the broker reports (they were sold or moved outside the bot)."""
+        held = (snap.get("raw_qty") or {}).get(sym)
+        if not snap.get("raw_qty") or (held or 0.0) >= qty - 1e-6:
+            return qty                          # no position list at all: nothing to compare with
+        held = max(0.0, held or 0.0)
+        if self._once_per_day(f"sleeve_sell_capped:{sid}:{sym}"):
+            self.db.log("warn", f"Sleeve {sid}: the book sells {qty:g} {sym} but the broker holds {held:g}; "
+                                f"selling {held:g}", alert=True)
+        return held
 
     def _live_rebalance_alert(self, sid: str, trades: list, prices: dict) -> None:
         """Live account only: one warn alert per sleeve and month, once an order was actually placed."""
@@ -290,7 +343,7 @@ class RebalanceMixin:
             # "qty" and "split" behave the same (a fractional order must be <= 1 share).
             whole, rest, below = rebalance.split_sell(qty, price, dec, full_exit,
                                                       float(s.sleeve_fractional_min_usd))
-            parts = [float(q) for q in rebalance.chunks(whole, unit, cap_usd, s.max_order_qty)] if whole else []
+            parts = [float(q) for q in distinct_chunks(rebalance.chunks(whole, unit, cap_usd, s.max_order_qty))]
             if rest > 0:
                 parts += rebalance.frac_chunks(rest, unit, cap_usd, s.max_order_qty, dec)
             if not parts:
@@ -312,7 +365,7 @@ class RebalanceMixin:
             return n
         whole = int(math.floor(qty + 1e-9))
         n = 0
-        for q in rebalance.chunks(whole, unit, cap_usd, s.max_order_qty):
+        for q in distinct_chunks(rebalance.chunks(whole, unit, cap_usd, s.max_order_qty)):
             oid = await self._place_stock(sid, sym, side, int(q), price, why)
             if oid and not any(o["id"] == oid for o in self.db.sleeve_orders(sid, 20, ("rejected",))):
                 n += 1

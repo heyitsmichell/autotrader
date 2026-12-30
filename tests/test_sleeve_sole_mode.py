@@ -1,10 +1,17 @@
 """Sole mode: swing off with exactly one sleeve enabled owns the whole account."""
 from __future__ import annotations
 
+import pandas as pd
 import pytest
 
 from tests.test_sleeve_manager import env, logs, seed_targets  # noqa: F401
 from tests.test_sleeve_manager import FakeBroker  # noqa: F401
+
+
+@pytest.fixture(autouse=True)
+def no_download(monkeypatch):
+    """No Yahoo history (tests that trade seed their targets): the real S&P 500 download takes ~12 s."""
+    monkeypatch.setattr("app.sleeves.data.daily_closes", lambda syms, period="18mo": pd.DataFrame())
 
 
 class Portfolio:
@@ -173,12 +180,17 @@ async def test_sole_external_cash_outflow_no_drawdown_pause(env):
     assert any("external USD cash change $-400.00" in m for m in logs(env.db))
 
 
-async def test_sole_cash_change_with_open_order_is_plain_sync(env):
+async def test_sole_cash_is_not_synced_while_an_order_is_open(env):
     eng, mgr = await _flow_setup(env)
     env.db.add_sleeve_order("momentum", "AAA", "stock", "BUY", 1, 50.0, "coid-open", status="working")
     eng.portfolio.nl, eng.portfolio.cash = 1300.0, 1300.0
     mgr._last_tick = 0.0
     await mgr.tick()
     st = env.db.sleeve_state("momentum")
-    assert st["cash"] == 1300.0 and st["start_capital"] == pytest.approx(1000.0)
+    assert st["cash"] == 1000.0 and st["start_capital"] == pytest.approx(1000.0)
     assert not any("external USD cash change" in m for m in logs(env.db))
+    env.db.update_sleeve_order(env.db.sleeve_orders("momentum", 1)[0]["id"], status="cancelled")
+    mgr._last_tick = 0.0
+    await mgr.tick()                                            # order gone: the $300 is a flow, not profit
+    st = env.db.sleeve_state("momentum")
+    assert st["cash"] == 1300.0 and st["start_capital"] == pytest.approx(1300.0)

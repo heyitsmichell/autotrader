@@ -34,9 +34,11 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
         self.last_error: str | None = None
         self.last_values: dict[str, dict] = {}
         self._retry_after: dict[str, float] = {}
+        self._sell_retry_after: dict[str, float] = {}
         self._dd_hits: dict[str, int] = {}
         self._last_eq: dict[str, float] = {}
         self._over_ticks = 0
+        self._cash_lag_ticks = 0
         try:            # the swing daily-loss limit subtracts the other sleeves' day P&L (risk.py)
             self.broker.__dict__["sleeve_day_pnl"] = self.others_day_pnl
             self.broker.sleeve_day_pnl_provider = self.others_day_pnl
@@ -102,6 +104,36 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
         self._event(sole, "flow", text)
         self.db.log("warn", f"Sleeve {sole}: {text}", alert=True)
 
+    def _cash_unposted(self, sole: str, broker_cash: float) -> bool:
+        """Sole mode: True while broker cash does not show a recent fill the ledger has already booked.
+
+        Copying that cash would make the equity look smaller (a sale's proceeds missing: the rebalance
+        would then sell the other stocks too) or bigger (a buy's debit missing), and the correction
+        would later be booked as an external flow. A sale gets until the end of the next trading day
+        (T+1); after that the difference is treated as an external flow."""
+        diff = broker_cash - self._cash(sole)
+        side = "SELL" if diff < 0 else "BUY"
+        last = None
+        if abs(diff) > CASH_LAG_USD:
+            last = max((datetime.fromisoformat(o["updated_at"] or o["ts"])
+                        for o in self.db.sleeve_orders(sole, 200)
+                        if o["side"] == side and float(o.get("filled_qty") or 0) > 0), default=None)
+        if last is None:
+            waiting = False
+        elif side == "BUY":
+            waiting = (now_utc() - last).total_seconds() < BUY_CASH_LAG_SECONDS
+        else:
+            settles = last.astimezone(now_et().tzinfo).date() + timedelta(days=1)
+            while not is_trading_day(settles):
+                settles += timedelta(days=1)
+            waiting = now_et().date() <= settles
+        self._cash_lag_ticks = self._cash_lag_ticks + 1 if waiting else 0
+        if self._cash_lag_ticks >= CASH_LAG_ALERT_TICKS and self._once_per_day(f"sleeve_cash_lag:{sole}"):
+            what = "sale proceeds" if side == "SELL" else "the cost of a buy"
+            self.db.log("warn", f"Sleeve {sole}: broker cash ${broker_cash:,.2f} does not show {what} yet "
+                                f"(${abs(diff):,.2f} difference); no orders until it does", alert=True)
+        return waiting
+
     def _once_per_day(self, key: str) -> bool:
         day = now_et().date().isoformat()
         if self.db.get_kv(key) == day:
@@ -132,12 +164,18 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
                                  "trade on the live account", alert=True)
         snap = await self._snapshot()
         sole = self.sole_sleeve()
+        cash_unposted = False
         if sole:
             if snap.get("net_liq") is None or snap.get("cash") is None:
                 return
-            if not snap.get("stale"):           # a stale (last-good) balance must not overwrite the ledger
-                self._sole_external_flow(sole, float(snap["cash"]), pre_cash)
-                self.db.upsert_sleeve_state(sole, cash=round(float(snap["cash"]), 2))
+            # Not overwritten by: a stale (last-good) balance; a balance read while an order is open (it
+            # may hold a fill that is booked next tick, which would then count twice); a late one.
+            started = bool(self.db.get_kv(f"sleeve_sole_init:{sole}"))
+            if not snap.get("stale") and not (started and self.db.sleeve_orders(sole, 1, OPEN_STATUSES)):
+                cash_unposted = started and self._cash_unposted(sole, float(snap["cash"]))
+                if not cash_unposted:
+                    self._sole_external_flow(sole, float(snap["cash"]), pre_cash)
+                    self.db.upsert_sleeve_state(sole, cash=round(float(snap["cash"]), 2))
         values = self._value(snap)
         if sole and sole in values:
             # The sole sleeve's equity is its cash (synced to the broker's cash above) plus the value
@@ -193,7 +231,7 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
             self._record(values, snap)
             await self._drawdown_checks(values)
         self._drift_checks()
-        if locked or not self._trading_window():
+        if locked or cash_unposted or not self._trading_window():
             return
         for sid in self.enabled_ids():
             if self.db.sleeve_orders(sid, 20, OPEN_STATUSES):
@@ -448,6 +486,7 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
         meta["passes"] = 0
         self.db.upsert_sleeve_state(sid, last_rebalance=None, meta=meta)
         self._retry_after.pop(sid, None)
+        self._sell_retry_after.pop(sid, None)
         self.db.set_kv(f"sleeve_whole_only:{sid}", None)
         self.db.set_kv(f"sleeve_live_alert:{sid}", None)    # a new live alert for this manual rebalance
         self._last_tick = 0.0

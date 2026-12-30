@@ -143,6 +143,8 @@ export default function MarketChart({ symbols, api, signals = [], status = null 
         let tick; try { tick = JSON.parse(e.data); } catch { return; } if (!tick || tick.symbol !== symbol) return;
         setPrice(tick.p); const t = frame === "1D" ? new Date(tick.t * 1000).toLocaleDateString("en-CA", { timeZone: "America/New_York" }) : Math.floor(tick.t / span) * span;
         const last = bars[bars.length - 1];
+        // a late print from an earlier bar: the chart only accepts the last bar or a newer one
+        if (last && (frame === "1D" ? String(t) < String(last.time) : Number(t) < Number(last.time))) return;
         if (last && String(last.time) === String(t)) { last.high = Math.max(last.high, tick.p); last.low = Math.min(last.low, tick.p); last.close = tick.p; last.volume += tick.v || 0; }
         else { bars.push({ time: t as Time, open: tick.p, high: tick.p, low: tick.p, close: tick.p, volume: tick.v || 0 }); }
         const b = bars[bars.length - 1];

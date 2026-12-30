@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 
 from fastapi import APIRouter, HTTPException, Request
@@ -128,7 +129,7 @@ def events(request: Request, limit: int = 100):
 async def execution_quality(request: Request):
     """Signal->order->fill delays, slippage, fill rate and what unfilled orders did afterwards."""
     st = request.app.state
-    report = build_execution_quality(st.db)
+    report = await asyncio.to_thread(build_execution_quality, st.db)  # heavy; keep the loop free
     try:
         report["missed_opportunities"] = await add_missed_opportunities(st.broker, report["unfilled"])
     except Exception as e:  # noqa: BLE001

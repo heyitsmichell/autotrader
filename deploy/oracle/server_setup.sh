@@ -77,6 +77,8 @@ TimeoutStopSec=60
 # SIGTERM only the app; it closes the Webull MCP child itself (control-group killed the child first,
 # so every loop errored until the SIGKILL)
 KillMode=mixed
+# New files (DB, logs, Webull token) are readable by this user only
+UMask=0077
 StandardOutput=append:$ROOT/data/trader.out.log
 StandardError=append:$ROOT/data/trader.err.log
 

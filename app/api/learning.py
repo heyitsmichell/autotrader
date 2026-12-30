@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from ..broker import BrokerError
 from ..config import LESSONS_FILE, STRATEGY_FILE
+from ..learning import proposed_lessons_path
 from ..strategy_docs import read_lessons, read_strategy
 from .deps import background
 from .models import LessonOut, LessonRollbackIn, LessonStatusIn, TextIn
@@ -131,6 +132,30 @@ def learning(request: Request):
         "review_every_days": s.review_every_days,
         "lessons": read_lessons(),
     }
+
+
+MAX_DRAFT_BYTES = 20 * 1024
+
+
+def _read_draft() -> dict:
+    """The LLM's unapproved lessons draft, size-capped. Read-only; missing file is normal."""
+    try:
+        with open(proposed_lessons_path(), "rb") as f:
+            raw = f.read(MAX_DRAFT_BYTES + 1)
+    except OSError:
+        return {"text": "", "truncated": False}
+    text = raw[:MAX_DRAFT_BYTES].decode("utf-8", errors="replace").lstrip()
+    if text.startswith("<!--") and "-->" in text:  # file header written for hand editing
+        text = text.split("-->", 1)[1]
+    return {"text": text.strip(), "truncated": len(raw) > MAX_DRAFT_BYTES}
+
+
+@router.get("/api/learning/reviews")
+def learning_reviews(request: Request, limit: int = 10):
+    rows = request.app.state.db.reviews(max(1, min(int(limit), 50)))
+    keys = ("id", "created_at", "trigger", "status", "n_outcomes", "evidence",
+            "lessons", "suggestions", "error")
+    return {"reviews": [{k: r.get(k) for k in keys} for r in rows], "draft": _read_draft()}
 
 
 @router.post("/api/learning/evaluate")

@@ -38,8 +38,8 @@ export default function SignalsTable({ signals, status, ml, onSelectSymbol }: {
       <div className="table-scroll">
         <table>
           <thead><tr>
-            <th>Symbol</th><th className="num">Last</th><th>Gate</th><th>Trend</th>
-            <th className="num">TA score</th><th className="num">ML p</th><th className="num">RSI</th><th className="num">From 10-day high</th>
+            <th scope="col">Symbol</th><th scope="col" className="num">Last</th><th scope="col">Gate</th><th scope="col">Trend</th>
+            <th scope="col" className="num">TA score</th><th scope="col" className="num">ML p</th><th scope="col" className="num">RSI</th><th scope="col" className="num">From 10-day high</th>
           </tr></thead>
           <tbody>
             {rows.map(s => {

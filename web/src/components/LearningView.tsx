@@ -9,6 +9,7 @@ import Segmented from "./ui/Segmented";
 
 import LessonTable from "./learning/LessonTable";
 import LessonDetail from "./learning/LessonDetail";
+import Reviews from "./learning/Reviews";
 import { readApprover, saveApprover, statusLabel } from "./learning/lessonMeta";
 
 type Perform = (label: string, fn: () => Promise<unknown>) => Promise<void>;
@@ -118,6 +119,8 @@ export default function LearningView({ onAction }: { onAction?: Perform }) {
         <LessonTable lessons={lessons} filtered={filteredLessons} loading={loading} onSelect={setSelectedLesson}
           onStatus={handleStatusChange} onRollback={handleRollback}/>
       </Section>
+
+      <Reviews reload={reload} />
 
       {selectedLesson && (
         <LessonDetail lesson={selectedLesson} onClose={() => setSelectedLesson(null)} />

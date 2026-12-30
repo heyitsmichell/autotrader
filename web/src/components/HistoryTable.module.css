@@ -3,3 +3,6 @@
 .clickable { cursor: pointer; }
 .clickable:hover td { background: var(--raise); }
 .detail { color: var(--ink-2); max-width: 48ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.open { border: 0; background: none; padding: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+@media (max-width: 720px) { .open { min-height: 44px; } }

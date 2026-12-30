@@ -17,7 +17,7 @@ from ..db import DB, DuplicateProposalError, decode
 from ..eligibility import check_eligibility
 from ..eventhub import hub
 from ..market import (market_is_open, market_is_open_extended, now_et, now_utc, order_session,
-                      session_phase)
+                      session_phase, start_of_today_et_utc)
 from ..portfolio import ACTIVE, DONE_CANCELLED, parse_orders
 from ..risk import OptionRiskManager, RiskManager, working_buy_symbols
 from ..sizing import max_allowed_qty, ml_size_factor, volatility_scaled_qty
@@ -34,7 +34,27 @@ if TYPE_CHECKING:  # typing-only host contract; no runtime base class
 else:
     _Host = object
 
+def _failed_names(consensus_checks, risk_checks) -> frozenset[str]:
+    """Rejection category: the names of the failed checks (no changing numbers)."""
+    names = set()
+    for kind, checks in (("gate", consensus_checks), ("risk", risk_checks)):
+        if isinstance(checks, str):
+            checks = json.loads(checks)
+        names.update(f"{kind}:{c['name']}" for c in checks or [] if not c["ok"])
+    return frozenset(names)
+
+
 class ProposalsMixin(_Host):
+    def _rejected_today(self, p: dict, category: frozenset[str]) -> int | None:
+        """Id of today's (ET) rejected row for this symbol + side + category, if any."""
+        since = start_of_today_et_utc().isoformat(timespec="seconds")
+        for row in self.db.proposals(limit=200, symbol=p["symbol"]):
+            if (row["status"] == "rejected" and row["side"] == p["side"]
+                    and row["created_at"] >= since
+                    and _failed_names(row.get("consensus"), row.get("risk_checks")) == category):
+                return row["id"]
+        return None
+
     async def _generate_proposals_deterministic(self, run_id: int, sigs: list[dict]) -> int:
         """Generate trade proposals deterministically (no LLM).
 
@@ -604,6 +624,13 @@ class ProposalsMixin(_Host):
                 "strategy_type": p.get("option_strategy", "SINGLE"),
                 "legs": json.dumps(p.get("legs")) if p.get("legs") else None,
             })
+
+        # A persisting block (daily loss, spread) would add a row every fast-loop pass: record the
+        # first rejection of an entry per ET day and category only. Exits are always recorded.
+        if not ok and p["side"] == "BUY" and self._is_opening(p):
+            category = _failed_names(gate["checks"], verdict.checks)
+            if category and (seen := self._rejected_today(p, category)) is not None:
+                return f"REJECTED (repeat of proposal #{seen}): {reason}"
 
         pid = self.db.add_proposal(
             run_id, p, status, reason, verdict.last_price,

@@ -123,14 +123,29 @@ def missed_trades(rows: list[dict]) -> dict:
                               key=lambda x: -x["n"])}
 
 
+def _from_first_trade(db, rows: list[dict]) -> list[dict]:
+    """Blank each sleeve's leading all-cash days (money moved in later is restated into those older rows).
+
+    A day is all cash only when `invested` is exactly 0; unknown (swing) days are kept."""
+    starts = db._rows("SELECT sleeve, MIN(CASE WHEN invested IS NULL OR invested != 0 THEN day END) AS start "
+                      "FROM sleeve_equity WHERE ns=? GROUP BY sleeve", db._sleeve_ns)
+    for x in starts:
+        for row in rows:
+            if x["start"] is None or row["day"] < x["start"]:
+                row.pop(x["sleeve"], None)
+    return rows
+
+
 def build_scorecard(db) -> dict:
-    rows = db.sleeve_equity_series(3650)
+    rows = _from_first_trade(db, db.sleeve_equity_series(3650))
     out = []
     for s in registry.SLEEVES:
         band = analytics.band_for(s.id, [(r["day"], r.get(s.id) or None) for r in rows])
         last = band["points"][-1] if band["points"] else {}
         vs = versus_spy(rows, s.id)
         code, text = verdict(vs, band)
+        if code == "none" and last:
+            text = "Just started: no full trading day yet."
         try:
             luck = luck_adjusted([r for _, r in analytics.load_reference_returns(s.id)])
         except (OSError, ValueError, KeyError):

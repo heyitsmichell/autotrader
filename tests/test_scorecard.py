@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import random
+from datetime import timedelta
 
-from app.scorecard import MIN_DAYS, luck_adjusted, missed_trades, verdict, versus_spy
+from app.market import now_et
+from app.scorecard import MIN_DAYS, build_scorecard, luck_adjusted, missed_trades, verdict, versus_spy
 from tests.test_api_support import HDR, make_client
 from tests.test_sleeves_api import app  # noqa: F401  (fixture)
 
@@ -70,3 +72,26 @@ async def test_endpoint(app):  # noqa: F811
     assert [s["id"] for s in j["strategies"]] == ["swing", "momentum", "putwrite", "vaa"]
     assert all(s["verdict"] == "none" and s["luck"] is not None for s in j["strategies"])
     print(j["missed"])
+
+
+def test_days_start_at_the_first_invested_day(app):  # noqa: F811
+    db = app.state.db
+    days = [(now_et().date() - timedelta(days=5 - i)).isoformat() for i in range(5)]
+    for i, day in enumerate(days):
+        db.record_sleeve_equity(day, "spy", 500.0 + i)
+        db.record_sleeve_equity(day, "swing", 100.0 + i)                                   # invested unknown
+        db.record_sleeve_equity(day, "momentum", 100.0 + i, 0.0, 100.0 + i)
+        db.record_sleeve_equity(day, "vaa", 100.0, 100.0, 0.0 if i < 3 else 90.0)          # first trade on day 4
+        db.record_sleeve_equity(day, "putwrite", 100.0, 100.0, 0.0)                        # never traded
+    got = {s["id"]: s for s in build_scorecard(db)["strategies"]}
+    assert [got[k]["days"] for k in ("swing", "momentum", "vaa", "putwrite")] == [4, 4, 1, 0]
+    assert got["putwrite"]["ret"] is None and got["putwrite"]["text"] == "No money in it yet."
+
+
+def test_first_invested_day_alone_is_just_started(app):  # noqa: F811
+    db = app.state.db
+    today = now_et().date()
+    db.record_sleeve_equity((today - timedelta(days=1)).isoformat(), "vaa", 100.0, 100.0, 0.0)
+    db.record_sleeve_equity(today.isoformat(), "vaa", 100.0, 10.0, 90.0)
+    vaa = build_scorecard(db)["strategies"][-1]
+    assert vaa["days"] == 0 and vaa["text"].startswith("Just started")
