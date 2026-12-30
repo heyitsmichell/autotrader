@@ -11,12 +11,12 @@ from .base import BaseRepo
 
 
 # Old signals that may go: never evaluated ones (learning data), ones a proposal points at, or the
-# last of its symbol-day (awaits evaluation). Rows are append-only, so "a later row of the same day
-# exists" only needs the next row of that symbol and namespace.
+# last of its symbol and hour (so also the last of the day, which awaits evaluation). Rows are append-only,
+# so "a later row of the same hour exists" only needs the next row of that symbol and namespace.
 _PRUNABLE = """id >= ? AND id < ? AND created_at < ? AND ret_5d IS NULL
     AND id NOT IN (SELECT signal_id FROM proposals WHERE signal_id IS NOT NULL)
-    AND substr(created_at, 1, 10) = (
-        SELECT substr(n.created_at, 1, 10) FROM signals n
+    AND substr(created_at, 1, 13) = (
+        SELECT substr(n.created_at, 1, 13) FROM signals n
         WHERE n.symbol = signals.symbol AND n.id > signals.id AND n.broker_mode IS signals.broker_mode
           AND n.webull_environment IS signals.webull_environment AND n.account_id IS signals.account_id
         ORDER BY n.id LIMIT 1)"""

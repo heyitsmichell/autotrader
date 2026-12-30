@@ -79,16 +79,15 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
         ids = self.enabled_ids()
         return ids[0] if len(ids) == 1 else None
 
-    def _sole_external_flow(self, sole: str, broker_cash: float, pre_cash: float | None) -> None:
+    def _sole_external_flow(self, sole: str, broker_cash: float) -> None:
         """Sole mode: USD cash that moved without the strategy (the user's own trades, a conversion)
-        is an external flow, not P&L. Detected on a tick with no open sleeve order and no booked fill
-        (the ledger cash is then exactly the expected cash); start capital and peak shift with it."""
-        if pre_cash is None or not self.db.get_kv(f"sleeve_sole_init:{sole}"):
+        is an external flow, not P&L; start capital and peak shift with it. Only called with no open
+        sleeve order and no fill missing from the broker's cash (see _tick), so the ledger, which books
+        every fill, is the expected cash, also on the tick that booked a fill."""
+        if not self.db.get_kv(f"sleeve_sole_init:{sole}"):
             return
         st = self.db.sleeve_state(sole) or {}
         ledger = round(float(st.get("cash") or 0.0), 2)
-        if abs(ledger - pre_cash) > 0.005 or self.db.sleeve_orders(sole, 20, OPEN_STATUSES):
-            return                              # a fill/fee was booked or an order is open: plain sync
         diff = round(broker_cash - ledger, 2)
         equity = float((self.last_values.get(sole) or {}).get("equity") or 0.0) or (
             ledger + float(st.get("invested") or 0.0))
@@ -147,10 +146,6 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
         self._ensure_states()
         self._check_kill_switch()
         self._check_settings_once()
-        pre_cash = None
-        _sole = self.sole_sleeve()
-        if _sole:
-            pre_cash = round(float((self.db.sleeve_state(_sole) or {}).get("cash") or 0.0), 2)
         await self.sync_orders()
         if not self.s.swing_enabled and len(self.enabled_ids()) != 1:
             if self._once_per_day("sleeves_sole_warned"):
@@ -174,7 +169,7 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
             if not snap.get("stale") and not (started and self.db.sleeve_orders(sole, 1, OPEN_STATUSES)):
                 cash_unposted = started and self._cash_unposted(sole, float(snap["cash"]))
                 if not cash_unposted:
-                    self._sole_external_flow(sole, float(snap["cash"]), pre_cash)
+                    self._sole_external_flow(sole, float(snap["cash"]))
                     self.db.upsert_sleeve_state(sole, cash=round(float(snap["cash"]), 2))
         values = self._value(snap)
         if sole and sole in values:

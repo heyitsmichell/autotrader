@@ -1,6 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
+import { TABS } from "@/lib/tabs";
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 import ApproveDrawer from "./ApproveDrawer";
 import BannerRail from "./BannerRail";
@@ -197,7 +198,7 @@ export default function Dashboard() {
         duplicateInstance={duplicateInstance}/>
       {notice && <div className={`${css["toast"]}`} role="status">{notice}</div>}
 
-      <div className={`${css["main-grid"]}`}>
+      <div className={`${css["main-grid"]}`} id="view-panel" role="tabpanel" aria-label={TABS.find(t => t.id === activeTab)?.label}>
         <div className={`${css["primary-column"]}`}>
           {activeTab === "today" && <Panel name="Today">
             <Today

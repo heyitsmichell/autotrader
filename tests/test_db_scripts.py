@@ -32,7 +32,7 @@ def test_backup_verifies_and_writes_to_dest(tmp_path):
     assert backup_db.main.__module__            # CLI entry exists
     for _ in range(3):
         backup_db.backup_database(src, dest, keep=2)
-    assert len(list(dest.glob("trader.backup-*"))) <= 3   # pruned (same-second names collapse)
+    assert len(list(dest.glob("trader.backup-*.db"))) <= 2     # pruned (-wal/-shm files are not backups)
 
 
 def test_backup_fails_on_corrupt_copy(tmp_path, monkeypatch):

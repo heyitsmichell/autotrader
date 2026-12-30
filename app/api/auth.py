@@ -62,16 +62,28 @@ def token_ok(request: Request) -> bool:
     return hmac.compare_digest(given.encode(), expected.encode())
 
 
-def install_auth(app: FastAPI, trusted_hosts: list[str] | None = None) -> None:
+def install_auth(app: FastAPI, trusted_hosts: list[str] | None = None,
+                 trusted_users: list[str] | None = None) -> None:
     """``trusted_hosts`` (TRUSTED_HOSTS) are extra Host names allowed besides loopback, e.g. the
-    server's private Tailscale name. Token and X-Trader checks apply to them unchanged."""
+    server's private Tailscale name. Token and X-Trader checks apply to them unchanged.
+
+    ``trusted_users`` (TRUSTED_USERS), when set, are the only Tailscale logins those extra names
+    answer to, for pages and API alike: the page carries the control token. Loopback is not
+    affected (an SSH tunnel has no Tailscale login)."""
     allowed = LOOPBACK_HOSTS | {h.lower() for h in (trusted_hosts or []) if h}
+    users = {u.lower() for u in (trusted_users or []) if u}
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
         host = request_hostname(request)
         if host not in allowed:
             return JSONResponse({"detail": "forbidden host"}, status_code=403, headers=_FRAME_HEADERS)
+        # `tailscale serve` passes on the Host the client typed, so "Host: localhost" can come from the
+        # tailnet too; it always adds X-Forwarded-Host, which a direct or SSH-tunnel request lacks.
+        if users and (host not in LOOPBACK_HOSTS or "x-forwarded-host" in request.headers) \
+                and (request.headers.get("tailscale-user-login") or "").strip().lower() not in users:
+            return JSONResponse({"detail": "this Tailscale login is not allowed (TRUSTED_USERS)"},
+                                status_code=403, headers=_FRAME_HEADERS)
         if request.method not in ("GET", "HEAD", "OPTIONS"):
             if request.url.path.startswith("/api/"):
                 if request.headers.get("x-trader") != "1" or not token_ok(request):

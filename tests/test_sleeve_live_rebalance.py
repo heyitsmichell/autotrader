@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import pytest
@@ -250,3 +251,92 @@ async def test_personal_sale_cash_is_a_deposit_and_gets_invested(env):
     await tick(mgr)                                             # next rebalance: targets are 50% of $1,300
     sold = sum(p["qty"] for p in env.broker.placed if p["side"] == "SELL")
     assert sold == pytest.approx(10 - 1300 * 0.995 * 0.5 / 100, abs=0.01)
+
+
+async def test_deposit_during_the_sells_is_a_flow_not_profit(env):
+    eng, mgr = holding(env)
+    await tick(mgr)
+    start = env.db.sleeve_state("momentum")["start_capital"]
+    env.broker.fill(env.broker.placed[0]["coid"], 4, 100.0)
+    eng.portfolio.cash = 700.0                                  # $400 of proceeds and a $300 deposit
+    await tick(mgr)
+    assert [f["amount"] for f in flows(env)] == [pytest.approx(300.0, abs=0.1)]
+    assert env.db.sleeve_state("momentum")["start_capital"] == pytest.approx(start + 300.0, abs=0.1)
+
+
+def age_orders(e, minutes):
+    ts = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat(timespec="seconds")
+    e.db.conn.execute("UPDATE sleeve_orders SET ts=?", (ts,))
+
+
+class DetailBroker(LiveBroker):
+    """The history page never shows the order; asking for it by id does (or raises ``error``)."""
+    detail, error = "", None
+
+    async def order_history_text(self):
+        return ""
+
+    async def order_detail_text(self, coid):
+        if self.error:
+            raise self.error
+        return self.detail.replace("COID", coid)
+
+
+async def detail_setup(e):
+    eng, mgr = holding(e)
+    e.broker.__class__ = DetailBroker
+    await tick(mgr)
+    return eng, mgr
+
+
+async def test_filled_order_missing_from_the_history_is_looked_up(env):
+    eng, mgr = await detail_setup(env)
+    env.broker.detail = ("Client Order ID: COID\n  Client Order ID: COID\n  Status: FILLED\n"
+                         "  Filled Quantity: 4\n  Average Fill Price: 100\n")
+    age_orders(env, 11)
+    await mgr.sync_orders()
+    assert env.db.sleeve_orders("momentum", 1)[0]["status"] == "filled"
+    assert env.db.sleeve_state("momentum")["cash"] == pytest.approx(400.0, abs=0.1)
+    assert "OLD" not in {h["symbol"] for h in env.db.sleeve_holdings("momentum")}
+
+
+@pytest.mark.parametrize("error,status", [(BrokerError("order not found"), "failed"),
+                                          (BrokerError("no reply", transport=True), "working"),
+                                          (BrokerError("Server error (HTTP 404): [X] no order"), "failed"),
+                                          (BrokerError("Server error (HTTP 503)"), "working"),
+                                          (BrokerError("Server error (HTTP 401)"), "working"),
+                                          (BrokerError("Internal error: ConnectionError: reset"), "working"),
+                                          (BrokerError("Broker is not connected"), "working"),
+                                          (BrokerError("cached failure (negative cache active)"), "working")])
+async def test_order_is_given_up_only_when_the_broker_says_it_has_none(env, error, status):
+    eng, mgr = await detail_setup(env)
+    env.broker.error = error
+    age_orders(env, 11)
+    await mgr.sync_orders()
+    assert env.db.sleeve_orders("momentum", 1)[0]["status"] == "working"       # one answer is not enough
+    for _ in range(4):
+        await mgr.sync_orders()
+    assert env.db.sleeve_orders("momentum", 1)[0]["status"] == status
+
+
+async def test_stuck_order_is_alerted_once_a_day(env):
+    eng, mgr = await detail_setup(env)
+    env.broker.error = BrokerError("timed out", transport=True)
+    await mgr.sync_orders()
+    assert not any("still open after" in m for m in logs(env.db))
+    age_orders(env, 20)
+    for _ in range(3):
+        await mgr.sync_orders()
+    assert sum("still open after 20 min" in m for m in logs(env.db)) == 1
+
+
+async def test_a_cached_failure_does_not_count_as_another_answer(env):
+    eng, mgr = await detail_setup(env)
+    age_orders(env, 11)
+    for want in ("working", "working", "failed"):       # one real answer, then the client repeats it
+        env.broker.error = BrokerError("Server error (HTTP 404): [X] no order")
+        await mgr.sync_orders()
+        assert env.db.sleeve_orders("momentum", 1)[0]["status"] == want
+        env.broker.error = BrokerError("get_order_detail: cached failure (negative cache active)")
+        await mgr.sync_orders()
+        assert env.db.sleeve_orders("momentum", 1)[0]["status"] == want

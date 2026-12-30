@@ -86,6 +86,8 @@ export default function TopBar({ status, busy, tab, onTab, onMode, onFlatten, on
       {tabs.map(([t, label]) => <button
         key={t}
         role="tab"
+        id={`tab-${t}`}
+        aria-controls="view-panel"
         aria-selected={tab === t}
         tabIndex={tab === t || !tabs.some(([id]) => id === tab) ? 0 : -1}
         className={`${css["tab"]} ${tab === t ? css["on"] : ""}`}

@@ -321,6 +321,7 @@ def load_settings() -> Settings:
         options_ml_retrain_days=max(1, _int("OPTIONS_ML_RETRAIN_DAYS", 7)),
         options_ml_live_weight=max(0.0, _float("OPTIONS_ML_LIVE_WEIGHT", 5.0)),
         trusted_hosts=[h.strip().lower() for h in _str("TRUSTED_HOSTS", "").split(",") if h.strip()],
+        trusted_users=[u.strip().lower() for u in _str("TRUSTED_USERS", "").split(",") if u.strip()],
         options_spread_log_times=_str("OPTIONS_SPREAD_LOG_TIMES", "09:31,09:33,09:35,09:40,09:45,10:00,10:30,12:00,15:30,15:40,15:45,15:55"),
         options_exit_underlying_stop=_bool("OPTIONS_EXIT_UNDERLYING_STOP", True),
         entry_pullback_gate=_bool("ENTRY_PULLBACK_GATE", False),

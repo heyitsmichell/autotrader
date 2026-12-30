@@ -328,6 +328,9 @@ class Settings:
     # TRUSTED_HOSTS: extra Host names the dashboard answers to besides loopback, e.g. the server's
     # private Tailscale name. Only for private networks: the dashboard has no login.
     trusted_hosts: list[str] = field(default_factory=list)
+    # TRUSTED_USERS: Tailscale logins that may open the dashboard on a TRUSTED_HOSTS name (empty = every
+    # device on the tailnet). `tailscale serve` adds the login to each request and removes forged ones.
+    trusted_users: list[str] = field(default_factory=list)
     # Options ML (learning mode): ranks, explores and records outcomes; never widens risk
     options_ml_enabled: bool = False           # OPTIONS_ML_ENABLED
     options_ml_explore_pct: float = 0.20       # OPTIONS_ML_EXPLORE_PCT: share of entries that try a random delta/DTE arm

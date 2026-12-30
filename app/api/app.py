@@ -253,10 +253,11 @@ def create_app(lifespan=lifespan, web_dir: Path | None = None, token: str | None
     app = FastAPI(title="AI Trader", lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.api_token = token or new_token()
     try:
-        trusted = load_settings().trusted_hosts
+        s = load_settings()
+        trusted, users = s.trusted_hosts, s.trusted_users
     except Exception:  # noqa: BLE001 - never let a settings problem widen access
-        trusted = []
-    install_auth(app, trusted)
+        trusted, users = [], []
+    install_auth(app, trusted, users)
     app.add_middleware(SelectiveGZip, minimum_size=1000, compresslevel=5)  # 1 CPU: not level 9
     for r in (auth.router, status.router, portfolio.router, proposals.router, options.router,
               learning.router, ml.router, research.router, controls.router, chart.router,

@@ -184,7 +184,8 @@ either:
 - an SSH tunnel: `ssh -i <your key> -N -L 8000:127.0.0.1:8000 ubuntu@<server>`, then open
   http://127.0.0.1:8000; or
 - a private-network name (for example Tailscale) listed in `TRUSTED_HOSTS`. The dashboard
-  then answers to that host name too. Token and header checks still apply.
+  then answers to that host name too. Token and header checks still apply. Set `TRUSTED_USERS`
+  to your Tailscale login so that no other login on the tailnet can open or control it.
 
 ### (b) On this PC
 

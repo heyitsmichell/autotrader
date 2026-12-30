@@ -131,6 +131,7 @@ class OrdersMixin:
         rows = self.db.sleeve_orders(None, 200, OPEN_STATUSES)
         if not rows:
             return
+        self._alert_stuck_orders(rows)
         try:
             seen = {o["client_order_id"]: o for o in parse_orders(await self.broker.order_history_text())}
             seen.update({o["client_order_id"]: o for o in parse_orders(await self.broker.open_orders_text())})
@@ -140,8 +141,10 @@ class OrdersMixin:
         for r in rows:
             o = seen.get(r["client_order_id"])
             age = (now_utc() - datetime.fromisoformat(r["ts"])).total_seconds()
+            if o is None and age > LOOKUP_SECONDS:
+                o = await self._look_up_order(r["client_order_id"])
             if o is None:
-                if age > GIVE_UP_SECONDS:
+                if age > GIVE_UP_SECONDS and self._order_unknown(r["client_order_id"]):
                     self._finish(r, "failed", "never seen at the broker")
                 continue
             st = (o.get("status") or "").upper()
@@ -177,6 +180,43 @@ class OrdersMixin:
             else:                                # cancelled / rejected / expired / failed
                 self._finish(r, "cancelled" if "CANCEL" in st else st.lower() or "failed",
                              f"broker status {st}")
+
+    async def _look_up_order(self, coid: str) -> dict | None:
+        """One order asked for by its id: the history page is short and can lag. None when the broker
+        does not return it. Only a real "no such order" counts as a miss: not a lost connection, a login
+        problem, a busy server or the broker client repeating a cached failure."""
+        fn = getattr(self.broker, "order_detail_text", None)
+        if fn is None:
+            return None
+        misses = self.__dict__.setdefault("_lookup_misses", {})
+        try:
+            found = next((o for o in parse_orders(await fn(coid) or "")
+                          if o.get("client_order_id") == coid and o.get("status")), None)
+        except BrokerError as e:
+            log.debug("sleeve order lookup %s: %s", coid, e)
+            if e.transport or not re.search(r"HTTP 4(?!01|03|08|29)\d\d|not.?found", str(e), re.I):
+                if "cached failure" not in str(e):      # the last answer repeated: neither a new miss nor a reset
+                    misses.pop(coid, None)              # no real answer about this order
+                return None
+            found = None
+        if found:
+            misses.pop(coid, None)
+        else:
+            misses[coid] = misses.get(coid, 0) + 1
+        return found
+
+    def _order_unknown(self, coid: str) -> bool:
+        """May the order be booked as failed? Only after the broker said several times it has no such order."""
+        return (getattr(self.broker, "order_detail_text", None) is None
+                or self.__dict__.get("_lookup_misses", {}).get(coid, 0) >= LOOKUP_MISSES)
+
+    def _alert_stuck_orders(self, rows: list[dict]) -> None:
+        for r in rows:
+            minutes = (now_utc() - datetime.fromisoformat(r["ts"])).total_seconds() / 60
+            if minutes * 60 > STUCK_ORDER_SECONDS and self._once_per_day(f"sleeve_order_stuck:{r['sleeve']}"):
+                self.db.log("warn", f"Sleeve {r['sleeve']}: the {r['side']} {r['symbol']} order is still open after "
+                                    f"{minutes:.0f} min; this strategy does not trade until it is settled. "
+                                    "Check it in the Webull app", alert=True)
 
     def _finish(self, r: dict, status: str, why: str) -> None:
         rest = float(r["qty"]) - float(r.get("filled_qty") or 0)

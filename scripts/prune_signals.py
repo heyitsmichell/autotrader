@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Prune old rows from the signals table. Dry run unless --apply; --days must be at least 30.
+"""Prune old rows from the signals table. Dry run unless --apply; --days must be at least 14.
 
 Kept: evaluated signals (ret_5d set), signals a proposal refers to, and the last signal of each
-symbol per day. Deleting frees pages for reuse but does not shrink the file; run VACUUM by hand,
+symbol per hour. Deleting frees pages for reuse but does not shrink the file; run VACUUM by hand,
 with the app stopped and free disk space equal to the database size, if you need the space back.
 Not scheduled anywhere; it could run after the nightly backup (scripts/backup_db.py).
 """
@@ -22,11 +22,11 @@ from app.db.maintenance import prune_signals  # noqa: E402
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("db", type=Path, help="path to the SQLite database")
-    ap.add_argument("--days", type=int, required=True, help="keep this many days (minimum 30)")
+    ap.add_argument("--days", type=int, required=True, help="keep this many days (minimum 14)")
     ap.add_argument("--apply", action="store_true", help="delete (default: only count)")
     args = ap.parse_args(argv)
-    if args.days < 30:
-        ap.error("--days must be at least 30")
+    if args.days < 14:
+        ap.error("--days must be at least 14")
     if not args.db.is_file():
         ap.error(f"no database at {args.db}")
     mode = "rw" if args.apply else "ro"
