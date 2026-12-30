@@ -72,7 +72,7 @@ class RebalanceMixin:
                                 "retrying in 30 min")
             return None
         tg = {data.to_broker(k): v for k, v in tg.items()}   # Webull spells BRK-B as BRK.B
-        meta.update({"targets": tg, "targets_month": month, "passes": 0,
+        meta.update({"targets": tg, "targets_month": month, "passes": 0, "refused": 0,
                      "targets_at": now_utc().isoformat(timespec="seconds")})
         self.db.upsert_sleeve_state(sid, meta=meta)
         return tg
@@ -81,7 +81,7 @@ class RebalanceMixin:
         st = self.db.sleeve_state(sid) or {}
         if st.get("paused") or not self._due_month(sid) or self.eng.kill_switch:
             return
-        if time.monotonic() < self._sell_retry_after.get(sid, 0):
+        if time.monotonic() < self._unsent_retry_after.get(sid, 0):
             return
         holdings = {h["symbol"]: float(h["qty"]) for h in self.db.sleeve_holdings(sid) if h["kind"] == "stock"}
         if not holdings and (values.get(sid, {}).get("equity") or self._cash(sid)) < self.s.sleeve_min_trade_usd:
@@ -120,11 +120,14 @@ class RebalanceMixin:
         trades = rebalance.diff(holdings, tg, size_eq * 0.995, prices, self.s.sleeve_min_trade_usd,
                                 fractional=frac, decimals=dec, whole_only=whole_only)
         top = ", ".join(f"{k} {v:.0%}" for k, v in sorted(tg.items(), key=lambda kv: -kv[1]))
-        used_up = bool(trades) and meta.get("passes", 0) >= MAX_PASSES_PER_MONTH
+        refused = meta.get("refused", 0) >= MAX_REFUSED_PER_MONTH
+        used_up = bool(trades) and (refused or meta.get("passes", 0) >= MAX_PASSES_PER_MONTH)
         if not trades or used_up:
             self.db.upsert_sleeve_state(sid, last_rebalance=now_utc().isoformat(timespec="seconds"))
             if used_up:
-                self.db.log("warn", f"Sleeve {sid}: rebalance stopped after {MAX_PASSES_PER_MONTH} passes "
+                self.db.log("warn", f"Sleeve {sid}: rebalance stopped after "
+                                    + (f"{MAX_REFUSED_PER_MONTH} refused tries " if refused
+                                       else f"{MAX_PASSES_PER_MONTH} passes ") +
                                     f"with {len(trades)} trade(s) not done; partly rebalanced", alert=True)
                 self._event(sid, "rebalance", f"Partly rebalanced ({len(trades)} trade(s) not done) toward {top}"[:200])
             else:
@@ -147,11 +150,7 @@ class RebalanceMixin:
                 self.db.upsert_sleeve_state(sid, meta=meta)
                 self._live_rebalance_alert(sid, trades, prices)
                 return
-            # nothing went out: not a pass (12 refusals in a row must not close the month), but slow down
-            self._sell_retry_after[sid] = time.monotonic() + UNSENT_RETRY_SECONDS
-            if self._once_per_day(f"sleeve_sells_unsent:{sid}"):
-                self.db.log("warn", f"Sleeve {sid}: none of the {len(sells)} rebalance sell(s) went out; "
-                                    "retrying every 10 min", alert=True)
+            self._none_went_out(sid, meta, f"none of the {len(sells)} rebalance sell(s) went out")
             if not frac:
                 return
             # fractional: nothing sellable went out (caps too small); do not block the buys forever
@@ -182,9 +181,7 @@ class RebalanceMixin:
                                 f"(${need:,.2f} needed)")
             return
         scale = min(1.0, (budget * 0.995) / need) if need > 0 else 0.0
-        if not frac:
-            meta["passes"] = meta.get("passes", 0) + 1
-            self.db.upsert_sleeve_state(sid, meta=meta)
+        newest = max((o["id"] for o in self.db.sleeve_orders(sid, 1)), default=0)
         placed = 0
         for sym, side, qty in trades:
             if frac and sym not in whole_only:
@@ -196,7 +193,16 @@ class RebalanceMixin:
             q = int(math.floor(qty * scale))
             if q >= 1 and q * prices[sym] >= min(self.s.sleeve_min_trade_usd, budget):
                 placed += await self._send_chunks(sid, sym, side, q, prices[sym], "rebalance")
-        if frac:
+        # every order row counts here, also those of a buy that was refused on the spot
+        rows = [o for o in self.db.sleeve_orders(sid, 200) if o["id"] > newest]
+        if rows and all(o["status"] == "rejected" for o in rows):
+            if not sells:                       # already counted when the sells did not go out
+                self._none_went_out(sid, meta, f"all {len(rows)} rebalance buy(s) were refused")
+            return
+        if not frac:
+            meta["passes"] = meta.get("passes", 0) + 1
+            self.db.upsert_sleeve_state(sid, meta=meta)
+        else:
             if not placed and bp is not None and bp < cash:
                 self._warn_once(sid, f"Sleeve {sid}: waiting for buying power (${bp:,.2f} available, "
                                      f"sleeve cash ${cash:,.2f})")
@@ -207,6 +213,15 @@ class RebalanceMixin:
             self.db.upsert_sleeve_state(sid, meta=meta)
         if placed:
             self._live_rebalance_alert(sid, [(s, sd, q * scale) for s, sd, q in trades], prices)
+
+    def _none_went_out(self, sid: str, meta: dict, what: str) -> None:
+        """A pass whose orders were all refused is not a pass (12 of them would close the month within
+        minutes): try again in 10 minutes, for about one trading day."""
+        meta["refused"] = meta.get("refused", 0) + 1
+        self.db.upsert_sleeve_state(sid, meta=meta)
+        self._unsent_retry_after[sid] = time.monotonic() + UNSENT_RETRY_SECONDS
+        if self._once_per_day(f"sleeve_orders_unsent:{sid}"):
+            self.db.log("warn", f"Sleeve {sid}: {what}; retrying every 10 min", alert=True)
 
     def _sellable(self, sid: str, sym: str, qty: float, snap: dict) -> float:
         """``qty`` capped at the shares the broker reports (they were sold or moved outside the bot)."""
@@ -291,7 +306,7 @@ class RebalanceMixin:
         self._event(sid, "capital", text)
         if fund >= self.s.sleeve_min_trade_usd and not self.db.sleeve_orders("vaa", 1, OPEN_STATUSES):
             meta = _meta(self.db.sleeve_state("vaa"))
-            meta["passes"] = 0
+            meta["passes"] = meta["refused"] = 0
             self.db.upsert_sleeve_state("vaa", last_rebalance=None, meta=meta)
 
     def _cap_usd(self) -> float:

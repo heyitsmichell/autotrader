@@ -33,7 +33,8 @@ DD_CONFIRM_TICKS = 3               # drawdown pause needs this many consecutive 
 CASH_LAG_USD = 5.0                 # broker cash this far from the ledger after a fill: not posted yet
 BUY_CASH_LAG_SECONDS = 600.0       # how long a buy's debit may be missing before it is an external inflow
 CASH_LAG_ALERT_TICKS = 3           # a lag this many ticks long is alerted (one tick is just a slow balance)
-UNSENT_RETRY_SECONDS = 600.0       # wait after a rebalance pass in which no sell went out
+UNSENT_RETRY_SECONDS = 600.0       # wait after a rebalance pass whose orders were all refused
+MAX_REFUSED_PER_MONTH = 36         # such passes (about one trading day) before the month is closed
 MAX_PASSES_PER_MONTH = 12          # rebalance passes before a month is closed with a warning
 VAA_SYMBOLS = list(dict.fromkeys(vaa.G12 + vaa.DEFENSIVE))
 

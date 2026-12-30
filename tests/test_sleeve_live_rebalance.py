@@ -14,10 +14,10 @@ from tests.test_sleeve_sole_mode import build
 
 
 class LiveBroker(FakeBroker):
-    refuse_sells = False
+    refuse_sells = refuse_buys = False
 
     async def place_order(self, sym, side, qty, px, coid, trading_session=None, **kw):
-        if side == "SELL" and self.refuse_sells:
+        if self.refuse_sells if side == "SELL" else self.refuse_buys:
             raise BrokerError("order refused")
         self.placed.append(dict(sym=sym, side=side, qty=qty, coid=coid, **kw))
 
@@ -124,11 +124,58 @@ async def test_refused_sells_do_not_use_up_the_month(env):
     eng, mgr = holding(env)
     env.broker.refuse_sells = True
     for _ in range(15):
-        mgr._sell_retry_after.clear()
+        mgr._unsent_retry_after.clear()
         await tick(mgr)
     assert passes(env) == 0
     assert not env.db.sleeve_state("momentum")["last_rebalance"]
     assert sum("sell(s) went out" in m for m in logs(env.db)) == 1
+
+
+async def test_refused_buys_do_not_use_up_the_month(env):
+    eng, mgr = holding(env)
+    await sell_and_fill(env, mgr)
+    eng.portfolio.cash = 400.0
+    env.broker.refuse_buys = True
+    for _ in range(15):
+        mgr._unsent_retry_after.clear()
+        await tick(mgr)
+    assert passes(env) == 1                                     # the sell pass only
+    assert not env.db.sleeve_state("momentum")["last_rebalance"]
+    n = len(env.db.sleeve_orders("momentum", 200))
+    await tick(mgr)                                             # waits 10 minutes between tries
+    assert len(env.db.sleeve_orders("momentum", 200)) == n
+    env.broker.refuse_buys = False
+    mgr._unsent_retry_after.clear()
+    await tick(mgr)
+    assert {p["sym"] for p in env.broker.placed[1:]} == {"NEW"}
+
+
+@pytest.mark.parametrize("side", ["sells", "buys"])
+async def test_a_day_of_refusals_closes_the_month_with_an_alert(env, side):
+    eng, mgr = holding(env)
+    if side == "buys":
+        await sell_and_fill(env, mgr)
+        eng.portfolio.cash = 400.0
+    setattr(env.broker, f"refuse_{side}", True)
+    for _ in range(40):
+        mgr._unsent_retry_after.clear()
+        await tick(mgr)
+    assert env.db.sleeve_state("momentum")["last_rebalance"]
+    assert sum("36 refused tries" in m for m in logs(env.db)) == 1
+
+
+async def test_no_orders_from_a_stale_balance(env):
+    eng, mgr = holding(env)
+    await sell_and_fill(env, mgr)
+
+    async def stale():
+        return {"balance": {"net_liq": 600.0, "cash": 0.0, "stale": True}}
+    fresh, eng.portfolio.snapshot = eng.portfolio.snapshot, stale
+    await tick(mgr)
+    assert len(env.broker.placed) == 1                          # KEEP is not trimmed to the short net liq
+    eng.portfolio.snapshot, eng.portfolio.cash = fresh, 400.0
+    await tick(mgr)
+    assert {p["sym"] for p in env.broker.placed[1:]} == {"NEW"}
 
 
 async def test_refused_sells_wait_before_the_next_try(env):

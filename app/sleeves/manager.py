@@ -34,7 +34,7 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
         self.last_error: str | None = None
         self.last_values: dict[str, dict] = {}
         self._retry_after: dict[str, float] = {}
-        self._sell_retry_after: dict[str, float] = {}
+        self._unsent_retry_after: dict[str, float] = {}
         self._dd_hits: dict[str, int] = {}
         self._last_eq: dict[str, float] = {}
         self._over_ticks = 0
@@ -164,7 +164,7 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
                                  "trade on the live account", alert=True)
         snap = await self._snapshot()
         sole = self.sole_sleeve()
-        cash_unposted = False
+        cash_unposted = bool(sole and snap.get("stale"))    # an old balance: no orders sized from it
         if sole:
             if snap.get("net_liq") is None or snap.get("cash") is None:
                 return
@@ -483,10 +483,10 @@ class SleeveManager(ValuationMixin, OrdersMixin, RebalanceMixin, PutWriteMixin, 
         meta = _meta(st)
         meta.pop("targets", None)
         meta.pop("targets_month", None)
-        meta["passes"] = 0
+        meta["passes"] = meta["refused"] = 0
         self.db.upsert_sleeve_state(sid, last_rebalance=None, meta=meta)
         self._retry_after.pop(sid, None)
-        self._sell_retry_after.pop(sid, None)
+        self._unsent_retry_after.pop(sid, None)
         self.db.set_kv(f"sleeve_whole_only:{sid}", None)
         self.db.set_kv(f"sleeve_live_alert:{sid}", None)    # a new live alert for this manual rebalance
         self._last_tick = 0.0
