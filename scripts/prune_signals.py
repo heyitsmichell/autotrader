@@ -4,7 +4,7 @@
 Kept: evaluated signals (ret_5d set), signals a proposal refers to, and the last signal of each
 symbol per hour. Deleting frees pages for reuse but does not shrink the file; run VACUUM by hand,
 with the app stopped and free disk space equal to the database size, if you need the space back.
-Not scheduled anywhere; it could run after the nightly backup (scripts/backup_db.py).
+The nightly job does the same when SIGNALS_KEEP_DAYS is set.
 """
 
 from __future__ import annotations

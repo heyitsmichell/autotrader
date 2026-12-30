@@ -250,3 +250,71 @@ async def test_api(tmp_path):
             assert (await c.post("/api/shadows/nope/reset", headers=HDR)).status_code == 404
     finally:
         app.state.db.close()
+
+
+# -------------------------------------------------------------------- fixed weights (SPY, steady mix)
+@pytest.fixture
+def fixed(env, monkeypatch):
+    monkeypatch.setattr(registry, "SHADOWS", tuple(d for d in registry.SHADOWS if d.kind == "fixed"))
+    env.broker.prices.update({"SPY": 500.0, "IEF": 100.0, "GLD": 250.0})
+    env.calls, env.divs = [], []
+
+    def dividends(symbols, after, upto):
+        env.calls.append((sorted(symbols), after, upto))
+        if isinstance(env.divs, Exception):
+            raise env.divs
+        return [r for r in env.divs if r[0] in symbols and after < r[1] <= upto]
+    monkeypatch.setattr(data, "dividends", dividends)
+    return env
+
+
+def _qty(db, sid):
+    return {h["symbol"]: h["qty"] for h in db.shadow_holdings(sid)}
+
+
+async def test_fixed_mix_buys_its_weights_and_resets_once_a_year(fixed):
+    m, db = fixed.mgr, fixed.db
+    await m.tick()
+    assert m.last_error is None and fixed.broker.placed == []
+    assert _qty(db, "steady_mix") == {"SPY": 119, "IEF": 199, "GLD": 79} and _qty(db, "spy_hold") == {"SPY": 199}
+    view = {v["id"]: v for v in m.summary()["shadows"]}
+    assert view["steady_mix"]["next_rebalance"] == "2027-01-04"
+    fixed.broker.prices["GLD"] = 500.0
+    n = len(db.shadow_trades("steady_mix"))
+    at("2026-12-30", "11:00")                        # a new month is not a new year
+    await m.tick()
+    assert len(db.shadow_trades("steady_mix")) == n
+    at("2027-01-04", "11:00")
+    await m.tick()
+    eq = m._equity("steady_mix")[0]
+    assert _qty(db, "steady_mix")["GLD"] * 500 / eq == pytest.approx(0.2, abs=0.01)
+    assert db.shadow_state("steady_mix")["cash"] >= 0 and fixed.broker.placed == []
+
+
+async def test_fixed_dividends_are_credited_once_after_tax(fixed):
+    m, db = fixed.mgr, fixed.db
+    await m.tick()
+    cash = db.shadow_state("spy_hold")["cash"]
+    fixed.divs = [("SPY", "2026-12-01", 9.0), ("SPY", "2026-12-18", 2.0), ("SPY", "2026-12-21", 5.0)]
+    at("2026-12-21", "11:00")                        # bought on the 1st: not entitled; the 21st is counted tomorrow
+    for _ in range(3):
+        await m.tick()
+    assert db.shadow_state("spy_hold")["cash"] == pytest.approx(cash + 199 * 2.0 * 0.7, abs=0.01)
+    assert sum(c[0] == ["SPY"] for c in fixed.calls) == 1
+    at("2026-12-22", "11:00")
+    await m.tick()
+    assert db.shadow_state("spy_hold")["cash"] == pytest.approx(cash + 199 * 7.0 * 0.7, abs=0.01)
+
+
+async def test_fixed_dividends_are_not_lost_when_yahoo_fails(fixed):
+    m, db = fixed.mgr, fixed.db
+    await m.tick()
+    cash = db.shadow_state("spy_hold")["cash"]
+    fixed.divs = RuntimeError("down")
+    at("2026-12-21", "11:00")
+    await m.tick()
+    assert db.shadow_state("spy_hold")["cash"] == cash and m.last_error is None
+    fixed.divs = [("SPY", "2026-12-18", 2.0)]
+    m._retry_after.clear()
+    await m.tick()
+    assert db.shadow_state("spy_hold")["cash"] == pytest.approx(cash + 199 * 2.0 * 0.7, abs=0.01)

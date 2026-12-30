@@ -534,6 +534,16 @@ class Learner:
             results["errors"].append(err)
             self.db.log("error", f"Nightly job: {err}")
 
+        # 6. Thin out old signals (off unless SIGNALS_KEEP_DAYS is set)
+        try:
+            if self.s.signals_keep_days > 0:
+                n = await asyncio.to_thread(self.db.prune_old_signals, self.s.signals_keep_days)
+                self.db.log("info", f"Nightly job: removed {n} old signal(s)")
+        except Exception as e:
+            err = f"Signal clean-up failed: {type(e).__name__}: {e}"
+            results["errors"].append(err)
+            self.db.log("error", f"Nightly job: {err}")
+
         # Log nightly job completion
         self.db.log("info", f"Nightly job complete: outcomes={results['outcomes_evaluated']}, "
                          f"review={'yes' if results['review'] else 'no'}, "

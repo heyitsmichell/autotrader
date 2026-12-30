@@ -27,6 +27,7 @@ COST_BPS = 10.0
 TOP_N = 10
 REPLAY_AFTER = (16, 30)          # swing_dynamic: first tick at/after 16:30 ET on a trading day
 REPLAY_RETRY_SECONDS = 1800.0
+DIVIDEND_TAX = 0.30              # US tax withheld from a Singapore investor's dividends (kind "fixed")
 
 
 def _f(v) -> float | None:
@@ -93,6 +94,8 @@ class ShadowManager:
                 if d.mode == "option":
                     await options.step(self, d, window)
                     continue
+                if window and d.kind == "fixed":
+                    await self._credit_dividends(d)
                 if window and self._due_month(d.id):
                     await self._rebalance(d)
                 await self._value(d.id)
@@ -162,6 +165,8 @@ class ShadowManager:
             return True
         d = datetime.fromisoformat(last).date()
         today = now_et().date()
+        if registry.get(sid).kind == "fixed":
+            return d.year != today.year
         return (d.year, d.month) != (today.year, today.month)
 
     @staticmethod
@@ -286,8 +291,38 @@ class ShadowManager:
             return None
         return strategies.trend_signal(close[sym], rule)
 
+    # ------------------------------------------------------------------ dividends (kind "fixed")
+    async def _credit_dividends(self, d: registry.ShadowDef) -> None:
+        """Once a day: cash for every ex-date since the last check, up to yesterday (Yahoo can list today's
+        late). Prices are unadjusted, so without this a fund that pays out looks worse than it is."""
+        st = self.db.shadow_state(d.id) or {}
+        held = self.db.shadow_holdings(d.id)
+        if not held or not st.get("last_rebalance"):
+            return
+        meta, today = _meta(st), now_et().date()
+        done = meta.get("dividends_to") or st["last_rebalance"][:10]
+        upto = (today - timedelta(days=1)).isoformat()
+        key = f"{d.id}:dividends"
+        if done >= upto or time.monotonic() < self._retry_after.get(key, 0):
+            return
+        try:
+            rows = await asyncio.to_thread(data.dividends, [h["symbol"] for h in held], done, upto)
+        except Exception as e:  # noqa: BLE001 - tried again later; nothing is marked as done
+            self._retry_after[key] = time.monotonic() + 1800
+            log.warning("shadow %s: dividends unavailable: %s", d.id, e)
+            return
+        qty = {h["symbol"]: float(h["qty"]) for h in held}
+        net = round(sum(qty[s] * amount for s, _day, amount in rows) * (1 - DIVIDEND_TAX), 2)
+        meta["dividends_to"] = upto
+        self.db.upsert_shadow_state(d.id, cash=round(self._cash(d.id) + net, 2), meta=meta)
+        if net:
+            self.db.log("info", f"Shadow {d.name}: ${net:,.2f} virtual dividends after tax "
+                                f"({', '.join(sorted({s for s, _d, _a in rows}))})")
+
     # ------------------------------------------------------------------ rebalance (virtual fills)
     async def _targets(self, d: registry.ShadowDef) -> dict[str, float] | None:
+        if d.kind == "fixed":
+            return dict(d.weights)
         meta = _meta(self.db.shadow_state(d.id))
         month = now_et().strftime("%Y-%m")
         if d.id == "amihud_quality" or d.daily:
@@ -413,6 +448,8 @@ class ShadowManager:
             done = (last_rb or "")[:10] == today.isoformat()
             nxt = (today.isoformat() if not done and is_trading_day(today)
                    else self._next_trading_days(today.isoformat(), 1))
+        if d.kind == "fixed" and last_rb:
+            nxt = self._next_trading_days(f"{last_rb[:4]}-12-31", 1)
         if d.id == "amihud_quality":
             nxt = self._next_trading_days(last_rb or st.get("start_date"), strategies.AMIHUD_REBALANCE_DAYS if last_rb else 1)
         return {

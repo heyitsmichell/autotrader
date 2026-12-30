@@ -43,10 +43,11 @@ class ShadowDef:
     name: str
     description: str
     rule: str
-    kind: str                       # "sp500" | "vaa_g4" | "swing_dynamic" | "amihud_quality" | "crypto_trend" | "option"
+    kind: str                       # "sp500" | "vaa_g4" | "swing_dynamic" | "amihud_quality" | "crypto_trend" | "option" | "fixed"
     expected: dict | None = field(default=None, hash=False, compare=False)
     band: float = 0.0               # target-weight shadows: skip a trade when |target - current| < band
     option: OptionSpec | None = None
+    weights: tuple[tuple[str, float], ...] = ()     # kind "fixed": (symbol, target weight), reset once a year
 
     def symbols(self) -> list[str]:
         if self.kind == "sp500":
@@ -55,6 +56,8 @@ class ShadowDef:
         if self.kind == "amihud_quality":
             from ..sleeves import data
             return data.sp500_symbols()
+        if self.kind == "fixed":
+            return [s for s, _ in self.weights]
         if self.kind == "swing_dynamic":
             return []                   # replayed daily, no monthly targets (app/shadows/swing_dynamic.py)
         if self.kind == "crypto_trend":
@@ -135,7 +138,21 @@ IBIT_PUT_ALWAYS = ShadowDef(
     "hold to expiry (cash-settled at intrinsic), reopen the next trading day.",
     "option", option=OptionSpec("IBIT", "PUT", "short", 0.30, 30, est_vol=0.50),
     expected={"cagr": 13.6, "sharpe": 0.58, "max_dd": -63.4, "window": "2016..2025-11, Black-Scholes + DVOL"})
-SHADOWS = SHADOWS + (AMIHUD_QUALITY, CRYPTO_TREND, IBIT_PUT_TREND, IBIT_PUT_ALWAYS)
+SPY_HOLD = ShadowDef(
+    "spy_hold", "S&P 500 fund (SPY)",
+    "Buys the S&P 500 fund and holds it. This is the yardstick every other strategy has to beat.",
+    "100% SPY, reset on the first trading day of each year. Dividends are credited in cash after 30% US tax.",
+    "fixed", weights=(("SPY", 1.0),),
+    expected={"cagr": 10.5, "sharpe": 0.63, "max_dd": -55.4, "window": "2005-01..2025-11, before dividend tax"})
+STEADY_MIX = ShadowDef(
+    "steady_mix", "Steady mix (stocks, bonds, gold)",
+    "Holds 60% S&P 500 fund, 20% US government bonds and 20% gold: smaller drops than the S&P 500, usually a "
+    "little less return. Rules and test: docs/STEADY_MIX_RULES.md.",
+    "60% SPY, 20% IEF, 20% GLD, reset to these weights on the first trading day of each year. Dividends are "
+    "credited in cash after 30% US tax.",
+    "fixed", weights=(("SPY", 0.6), ("IEF", 0.2), ("GLD", 0.2)),
+    expected={"cagr": 9.8, "sharpe": 0.90, "max_dd": -30.1, "window": "2005-01..2025-11, before dividend tax"})
+SHADOWS = SHADOWS + (AMIHUD_QUALITY, CRYPTO_TREND, IBIT_PUT_TREND, IBIT_PUT_ALWAYS, SPY_HOLD, STEADY_MIX)
 IDS = [d.id for d in SHADOWS]
 _BY_ID = {d.id: d for d in SHADOWS}
 

@@ -426,6 +426,7 @@ class Settings:
     sleeve_price_fallback_yahoo: bool = False  # SLEEVE_PRICE_FALLBACK_YAHOO: use the last Yahoo close when the broker has no sleeve price
     shadows_enabled: bool = False              # SHADOWS_ENABLED: run virtual-money shadow strategies (no orders)
     shadow_start_capital: float = 500000.0     # SHADOW_START_CAPITAL: virtual cash each shadow starts with
+    signals_keep_days: int = 0                 # SIGNALS_KEEP_DAYS: keep older signals only once an hour (0 = keep all, minimum 14)
 
     @property
     def is_live(self) -> bool:

@@ -23,15 +23,16 @@ _PRUNABLE = """id >= ? AND id < ? AND created_at < ? AND ret_5d IS NULL
 
 
 def prune_signals(conn: sqlite3.Connection, days: int, *, apply: bool = False,
-                  batch: int = 2000, pause: float = 0.2) -> int:
+                  batch: int = 2000, pause: float = 0.2, start: int = 0) -> int:
     """Delete (or with apply=False only count) unprotected signals older than ``days`` days.
 
-    ``days`` <= 0 keeps everything. ``conn`` must be in autocommit mode or is committed per batch.
+    ``start`` skips ids below it (already cleaned). ``days`` <= 0 keeps everything. ``conn`` must be in autocommit mode or is committed per batch.
     """
     if days <= 0:
         return 0
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).date().isoformat()
     lo, hi = conn.execute("SELECT MIN(id), MAX(id) FROM signals").fetchone()
+    lo = max(lo, start) if lo is not None else None
     total = 0
     while lo is not None and lo <= hi:
         first = conn.execute("SELECT created_at FROM signals WHERE id >= ? ORDER BY id LIMIT 1", (lo,)).fetchone()
@@ -49,7 +50,23 @@ def prune_signals(conn: sqlite3.Connection, days: int, *, apply: bool = False,
 
 
 class MaintenanceRepo(BaseRepo):
-    """Mixin for the DB facade: backup() and close()."""
+    """Mixin for the DB facade: backup(), prune_old_signals() and close()."""
+
+    def prune_old_signals(self, days: int) -> int:
+        """Delete unprotected signals older than ``days`` days on a connection of its own (call it in a
+        worker thread). Remembers how far it got, so a nightly run only reads one new day."""
+        if days <= 0:
+            return 0
+        path = Path(self.conn.execute("PRAGMA database_list").fetchone()[2])
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).date().isoformat()
+        upto = self._first_signal_id(">=", cutoff)
+        conn = sqlite3.connect(path, timeout=30, isolation_level=None)
+        try:
+            n = prune_signals(conn, days, apply=True, start=int(self.get_kv("signals_pruned_to") or 0))
+        finally:
+            conn.close()
+        self.set_kv("signals_pruned_to", upto)
+        return n
 
     def backup(self, suffix: str | None = None) -> Path:
         """Create a timestamped backup of the database file."""

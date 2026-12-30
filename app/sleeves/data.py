@@ -127,6 +127,18 @@ def daily_ohlc(symbols: list[str], period: str = "18mo") -> dict[str, pd.DataFra
     return out
 
 
+def dividends(symbols: list[str], after: str, upto: str) -> list[tuple[str, str, float]]:
+    """(symbol, ex-date, cash per share) with after < ex-date <= upto (ISO dates), from Yahoo."""
+    import yfinance as yf
+    out = []
+    for sym in sorted(set(symbols)):
+        for ts, amount in yf.Ticker(sym).dividends.items():
+            day = ts.date().isoformat()
+            if after < day <= upto and amount > 0:
+                out.append((sym, day, float(amount)))
+    return out
+
+
 def daily_ohlcv(symbols: list[str], period: str = "2y") -> dict[str, pd.DataFrame]:
     """Adjusted daily bars: {"open","high","low","close","volume"} DataFrames, same layout as daily_closes."""
     import yfinance as yf

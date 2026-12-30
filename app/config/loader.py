@@ -406,4 +406,5 @@ def load_settings() -> Settings:
         sleeve_price_fallback_yahoo=_bool("SLEEVE_PRICE_FALLBACK_YAHOO", False),
         shadows_enabled=_bool("SHADOWS_ENABLED", False),
         shadow_start_capital=max(0.0, _float("SHADOW_START_CAPITAL", 500000.0)),
+        signals_keep_days=max(14, _int("SIGNALS_KEEP_DAYS", 0)) if _int("SIGNALS_KEEP_DAYS", 0) > 0 else 0,
     )
