@@ -39,9 +39,11 @@ at the new era with a Withdrawal marker.
 
 **Shadows** (`SHADOWS_ENABLED`) are virtual-money strategies that trade on paper inside the app
 only, to compare ideas before risking capital: `mom_skip1w`, `overnight_mom`, `vaa_g4`,
-`swing_dynamic`, `amihud_quality`, `crypto_trend` (IBIT/ETHA), and the one-leg option shadows
-`ibit_put_trend` and `ibit_put_always`. A new option shadow is a registry entry, no new code
-(`docs/SHADOWS.md`).
+`swing_dynamic`, `amihud_quality`, `crypto_trend` (IBIT/ETHA), the one-leg option shadows
+`ibit_put_trend` and `ibit_put_always`, and two fixed-weight ones that reset once a year:
+`spy_hold` (just the S&P 500 fund, the yardstick) and `steady_mix` (60% SPY, 20% IEF bonds,
+20% GLD gold). The fixed-weight ones also credit dividends after 30% US tax. A new option or
+fixed-weight shadow is a registry entry, no new code (`docs/SHADOWS.md`).
 
 ## Dashboard tabs
 
@@ -136,6 +138,9 @@ template `deploy/oracle/live.env.example`.
   the settings to use). Then set `SLEEVE_FRACTIONAL=true` **before** `ALLOW_LIVE_AUTO_TRADING=true`
   and restart; with fractional off most stocks above ~$100 get 0 shares and the month closes
   with the cash idle (press **Rebalance now** after switching if that happened).
+- **Order safety.** An order missing from Webull's order list is looked up by its id before it is
+  given up, an order open for more than 15 minutes raises an alert, sells never exceed what the
+  broker holds, and a deposit that lands during a rebalance is booked as a deposit, not as profit.
 - **Alerts** go to a separate ntfy topic and every title starts with "LIVE". A Singapore balance
   has no Day P&L, so `KILL_DAILY_LOSS_USD` cannot fire there; the drawdown kill and the
   strategy pause still work.
@@ -175,6 +180,7 @@ Full guide: `deploy/oracle/README.md` (Oracle Cloud, Ubuntu).
 | App log | `tail -f ~/trader/logs/app.log` |
 | Stop / start / restart | `systemctl --user stop\|start\|restart ai-trader` |
 | Renew Webull login | `./auth.sh`, then restart the service |
+| Free disk space | `df -h /` (each update of the paper bot first writes a full database backup, about 7 GB) |
 
 Change settings by editing `~/trader/.env` on the server and restarting. That file is the live
 one; the PC `.env` is not.
@@ -260,6 +266,13 @@ expiry, expiry close, and the underlying's stop or time stop (`OPTIONS_EXIT_UNDE
   (`ALERT_*`); `TRUSTED_HOSTS`; strategies (`SLEEVE_*`, `SWING_ENABLED`, and for the live bot
   `SLEEVE_FRACTIONAL*`, `SLEEVE_PRICE_FALLBACK_YAHOO`).
 
+**Old signals.** The app stores every signal, which adds up to a million rows in a few weeks.
+`SIGNALS_KEEP_DAYS` (0 = keep all, otherwise at least 14) makes the nightly job keep that many days
+in full and, before that, only the last signal per stock per hour. Scored signals and signals behind
+a trade idea are always kept. The nightly job runs after the daily summary, so it needs
+`ALERT_DAILY_SUMMARY=true` and an alert channel. By hand: `scripts/prune_signals.py` (dry run by default).
+The database file does not shrink; the space is reused.
+
 ## Files
 
 ```
@@ -314,8 +327,31 @@ Reports in `data/experiments/` cover a strategy sweep, the rotation lab (`rotati
 entry timing (`intraday_breakout/`) and crypto trend (`crypto_trend/REPORT.md`). Catalogs and
 design notes are in `docs/`: `STRATEGY_CATALOG.md`, `OPTIONS_STRATEGY_CATALOG.md`,
 `SOCIAL_STRATEGIES.md`, `MOMENTUM_VARIANTS.md`, `SLEEVES_ARCHITECTURE.md`, `SHADOWS.md`,
-`RISK_TAB_PLAN.md`. Most active strategies lose to the index after costs; nothing here
-promises otherwise.
+`RISK_TAB_PLAN.md`. `docs/`, `data/` and `HANDOFF.md` are kept out of git.
+
+**What it shows so far (30 December 2026): no strategy here has a proven edge over holding SPY.**
+
+| Test | Per year | SPY | Worst drop | SPY | Verdict |
+|---|---|---|---|---|---|
+| Momentum, real past index members, 2011-2025 | about 12-13% | 13.6% | -41% to -44% | -32% | Did not beat SPY |
+| Quality momentum, same data | 14.8% | 13.6% | -40% | -32% | Failed its pass mark, dropped |
+| Steady mix 60/20/20, 2005-2025 | 9.8% | 10.5% | -30% | -55% | Passed: smaller drops, not more return |
+
+- **Older stock backtests are too good.** They use today's S&P 500 list, so they only pick from
+  companies that survived. Momentum shows about 41% a year that way. The dashboard's backtest figures for
+  stock strategies still have this bias.
+- Honest stock tests use `scripts/fetch_pit_prices.py` (past index members and prices),
+  `fetch_sec_facts.py` (company accounts by filing date) and `pit_momentum.py`. Some companies that
+  left the index have no prices, so these results are not exact either.
+- The steady mix trailed SPY in the year after its test (+4.9% against +13.3%).
+- New ideas need rules and a pass mark written before the test, then a virtual trial, then the
+  owner's yes before any real money.
+
+## What comes next
+
+1. 4 January 2027: first monthly rebalance of the live bot with real sells.
+2. After that: a weekly Claude researcher on the paper bot that writes ideas and never trades.
+3. About July 2027: first fair comparison of `spy_hold` and `steady_mix` (126 trading days).
 
 ## Troubleshooting
 

@@ -80,6 +80,10 @@ On the server (`ssh -i $env:USERPROFILE\.ssh\oracle_trader.key ubuntu@PUBLIC_IP`
 | Renew the Webull login (about every 15 days; the bot alerts you first) | `./auth.sh`, then `systemctl --user restart ai-trader` |
 | Back up the database | `sqlite3 data/trader.db ".backup data/backup.db"`, then on the PC: `scp -i $env:USERPROFILE\.ssh\oracle_trader.key ubuntu@PUBLIC_IP:trader/data/backup.db .` |
 | Memory and disk | `free -h` and `df -h /` |
+| Limit old signals | `SIGNALS_KEEP_DAYS=14` in `.env`, then restart (0 = keep all; the nightly job does the clean-up) |
+
+`-CodeOnly` first writes and checks a full copy of the server database (about 7 GB for the paper bot) and keeps the
+10 newest. If `df -h /` shows less than that free, delete old `data/trader.backup-*.db` files first, or the update stops.
 
 **Sending code changes from the PC.** Build the dashboard first if you changed it
 (`cd web; npm run build`), then:
